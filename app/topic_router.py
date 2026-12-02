@@ -286,6 +286,12 @@ def review_topic_report_endpoint(
 
     context_str = "\n\n---\n\n".join(context_blocks).strip()
 
+    valid_doc_ids = (
+        {f.stem for f in target_docs_dir.glob("*.md") if not f.name.startswith(".")}
+        if target_docs_dir.exists()
+        else None
+    )
+
     logger.info(f"[검수 단계 2] 룰베이스/LLM 품질 감사 시작 (신규 문서: {len(fresh_docs)}건, deep_audit: {deep_audit})...")
     try:
         review_result = reviewer.review_report(
@@ -295,6 +301,7 @@ def review_topic_report_endpoint(
             fresh_docs=fresh_docs,
             valid_image_urls=valid_image_urls if valid_image_urls else None,
             deep_audit=deep_audit,
+            valid_doc_ids=valid_doc_ids,
         )
         logger.info(f"[검수 단계 2 완료] 검수 결과 도출 완료")
         return {
@@ -317,6 +324,8 @@ def refine_topic_report_endpoint(
     reviewer: ReportReviewAgent = Depends(get_reviewer)
 ):
     """검수 피드백을 기반으로 자율 반추 루프(Self-Reflection Loop)를 통해 보고서를 최적화 갱신하고 본문 포함 결과를 반환한다."""
+    from app.loop_control import ReportBusyError
+
     existing = generator.get_report_detail(report_id)
     if not existing:
         raise HTTPException(status_code=404, detail="해당 생성 보고서를 찾을 수 없습니다.")
@@ -330,6 +339,8 @@ def refine_topic_report_endpoint(
             target_score=req.target_score,
             docs_dir=settings.docs_dir
         )
+    except ReportBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except RuntimeError as e:
         logger.exception(f"보고서 보정 실행 오류: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -361,14 +372,15 @@ def refine_topic_report_async_endpoint(
     docs_dir = settings.docs_dir
 
     def _worker():
-        task_manager.update_task(task_id, 20, "자율 반추 수렴 루프를 가동하여 보정 중...")
+        task_manager.update_task(task_id, 15, "자율 반추 수렴 루프를 가동하여 보정 중...")
         result = generator.refine_report_with_loop(
             report_id=report_id,
             initial_feedback=req.feedback,
             reviewer=reviewer,
             max_iterations=req.max_iterations,
             target_score=req.target_score,
-            docs_dir=docs_dir
+            docs_dir=docs_dir,
+            progress_callback=lambda p, msg: task_manager.update_task(task_id, p, msg),
         )
         task_manager.update_task(task_id, 95, "보고서 보정 최적화 및 저장 완료...")
         return result
@@ -384,6 +396,8 @@ def update_report_with_wiki_endpoint(
     generator: TopicReportGenerator = Depends(get_generator),
 ):
     """지정된 보고서에 대해 WikiDB의 최신 위키 문서를 탐색하여 안전한 증분 개정(Incremental Update)을 수행한다."""
+    from app.loop_control import ReportBusyError
+
     existing = generator.get_report_detail(report_id)
     if not existing:
         raise HTTPException(status_code=404, detail="해당 생성 보고서를 찾을 수 없습니다.")
@@ -395,6 +409,8 @@ def update_report_with_wiki_endpoint(
             force_all_matched=force_all_matched,
         )
         return result
+    except ReportBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         logger.exception(f"위키 문서 기반 보고서 업데이트 오류: {e}")
         raise HTTPException(status_code=500, detail=f"위키 문서 기반 업데이트 중 오류 발생: {str(e)}")

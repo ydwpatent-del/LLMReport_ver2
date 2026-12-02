@@ -62,6 +62,7 @@ class DocumentEntry(BaseModel):
     status: str = "completed"  # completed, failed, processing
     ingested_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     title: str
+    published_date: Optional[str] = None
     error_message: Optional[str] = None
 
 class ManifestData(BaseModel):

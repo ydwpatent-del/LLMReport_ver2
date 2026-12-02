@@ -257,19 +257,28 @@ class TopicReportGenerator:
                 # 긴 섹션 텍스트는 핵심 정량 데이터와 소제목을 보존하는 스마트 컨텍스트 추출 적용
                 smart_body = self._extract_smart_section_text(sec.text, max_chars=3500)
 
+                pub_label = f" | 발행시기: {doc['published_date']}" if doc.get("published_date") else ""
                 context_parts.append(
-                    f"### [참고 문서: {title}] - 섹션: {sec.heading} (분류: {getattr(sec, 'category', 'general')})\n"
+                    f"### [참고 문서: {title}] - 섹션: {sec.heading} (분류: {getattr(sec, 'category', 'general')}{pub_label})\n"
                     f"출처 문서 ID: `{doc_id}`\n"
                     f"본문 데이터:\n{smart_body}\n"
                     f"{table_desc}\n"
                     f"{img_desc}\n"
                 )
 
-        full_context = "\n---\n".join(context_parts)
+        from app.prompt_security import UNTRUSTED_CONTEXT_POLICY, wrap_untrusted_context
+
+        full_context = wrap_untrusted_context(
+            "\n---\n".join(context_parts),
+            tag_name="untrusted_context",
+            attrs={"role": "wiki_source_documents", "topic": topic},
+        )
         sources_summary = "\n".join(source_metadata)
 
         prompt = f"""당신은 첨단 산업 기술 및 시장 분석 수석 연구원입니다.
 아래 제공된 '기존 완본 문서 데이터베이스 컨텍스트'를 심층 분석하여, 요청된 주제 '{topic}'에 대한 고품질의 종합 리서치 보고서를 마크다운(Markdown) 형식으로 작성해 주십시오.
+
+{UNTRUSTED_CONTEXT_POLICY}
 
 [1. 분석가 역할 및 보고서 개요]
 - 당신은 첨단 산업 기술 및 시장 분석 수석 연구원으로서 기술 혁신과 시장 전망을 융합한 심층 전문 보고서를 작성합니다.
@@ -421,8 +430,10 @@ class TopicReportGenerator:
                         f"{table_desc}\n"
                     )
 
+        from app.prompt_security import UNTRUSTED_CONTEXT_POLICY, wrap_untrusted_context
+
         full_existing_context = (
-            "\n---\n".join(existing_context_parts)
+            wrap_untrusted_context("\n---\n".join(existing_context_parts), tag_name="untrusted_context", attrs={"role": "existing_basis"})
             if existing_context_parts
             else "(기존 보고서 본문에 이미 수록된 출처 및 정량 데이터를 기존 근거 기준으로 삼으십시오.)"
         )
@@ -440,8 +451,9 @@ class TopicReportGenerator:
 
             doc_id = doc["doc_id"]
             title = doc["title"]
+            pub_label = f" | 발행시기: {doc['published_date']}" if doc.get("published_date") else ""
             new_doc_titles.append(title)
-            new_source_metadata.append(f"- 제목: {title} (ID: {doc_id})")
+            new_source_metadata.append(f"- 제목: {title} (ID: {doc_id}{pub_label})")
 
             for sec in doc.get("sections", [])[:4]:
                 img_desc = ""
@@ -458,14 +470,18 @@ class TopicReportGenerator:
                 )
                 smart_body = self._extract_smart_section_text(getattr(sec, "text", ""), max_chars=2500)
                 context_parts.append(
-                    f"### [신규/개정 참고 문서: {title}] - 섹션: {sec.heading} (분류: {getattr(sec, 'category', 'general')})\n"
+                    f"### [신규/개정 참고 문서: {title}] - 섹션: {sec.heading} (분류: {getattr(sec, 'category', 'general')}{pub_label})\n"
                     f"출처 문서 ID: `{doc_id}`\n"
                     f"본문 데이터:\n{smart_body}\n"
                     f"{table_desc}\n"
                     f"{img_desc}\n"
                 )
 
-        full_new_context = "\n---\n".join(context_parts) if context_parts else "(신규 등재된 위키 문서의 추가 텍스트가 없습니다.)"
+        full_new_context = (
+            wrap_untrusted_context("\n---\n".join(context_parts), tag_name="untrusted_context", attrs={"role": "new_candidates"})
+            if context_parts
+            else "(신규 등재된 위키 문서의 추가 텍스트가 없습니다.)"
+        )
         sources_summary = "\n".join(new_source_metadata)
         new_titles_str = ", ".join(new_doc_titles) if new_doc_titles else "최신 지식DB 동기화"
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -473,6 +489,8 @@ class TopicReportGenerator:
         prompt = f"""당신은 첨단 산업 기술 및 시장 분석 수석 연구원입니다.
 아래에 제공된 [기존 작성 보고서 원본]과 [기존 작성분의 근거 위키 문서 데이터], 그리고 새롭게 등재/갱신된 [최신 위키 문서 데이터]를 상호 대조·분석하십시오.
 마구잡이로 내용을 단순 추가(맹목적 증분)하는 것을 엄격히 금지합니다. 반드시 **데이터의 실제 최신성 여부와 기술-시장 간 논리적 정합성을 먼저 리뷰(검증)**한 후, 검증된 델타 지식만을 반영하여 기존 보고서를 외과적 증분 개정(Surgical Incremental Revision)하십시오.
+
+{UNTRUSTED_CONTEXT_POLICY}
 
 [1. 기존 작성 보고서 원본]
 {current_markdown}
@@ -522,8 +540,42 @@ class TopicReportGenerator:
 """
         return prompt
 
-    def _call_gemini_api(self, prompt: str, log_subject: str) -> str:
-        """다중 API 키 로테이션 및 동적 모델 Fallback을 적용하여 Gemini LLM 텍스트 생성을 수행한다."""
+    @staticmethod
+    def _atomic_write_report(target_file: Path, content: str) -> None:
+        """보고서 마크다운을 임시 파일 + fsync + os.replace로 원자적 저장한다."""
+        import tempfile
+
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(target_file.parent),
+                prefix=f".{target_file.stem}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_f:
+                tmp_path = Path(tmp_f.name)
+                tmp_f.write(content)
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
+            os.replace(str(tmp_path), str(target_file))
+        except Exception:
+            if tmp_path and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _call_gemini_api(
+        self,
+        prompt: str,
+        log_subject: str,
+        config: Optional[object] = None,
+        usage_collector: Optional[dict] = None,
+        trace_id: Optional[str] = None,
+        deadline_monotonic: Optional[float] = None,
+    ) -> str:
+        """다중 API 키 로테이션, 동적 모델 Fallback, 텔레메트리 및 데드라인을 적용해 Gemini LLM 호출을 수행한다."""
         from app.gemini_client import generate_content_with_fallback
 
         keys_to_try = self.api_keys or ([self.api_key] if self.api_key else get_gemini_api_keys_list())
@@ -539,10 +591,14 @@ class TopicReportGenerator:
         response_text, last_error = generate_content_with_fallback(
             contents=prompt,
             api_keys=keys_to_try,
+            config=config,
             injected_client=self.client if is_custom_client else None,
             log_subject=log_subject,
             pacing_delay=2.5,
             rate_limit_delay=4.0,
+            usage_collector=usage_collector,
+            trace_id=trace_id,
+            deadline_monotonic=deadline_monotonic,
         )
 
         if not response_text:
@@ -563,8 +619,26 @@ class TopicReportGenerator:
         reviewer: Optional[object] = None,
     ) -> dict:
         """기존 보고서와 기존 근거 문서, 신규/갱신 위키 문서를 대조하여 증분 초안을 작성하고,
-        논리적 정합성 및 최신 데이터 반영 여부를 리뷰(검수) 및 보정한 뒤 최종 본문을 In-place 저장한다.
+        논리적 정합성 및 최신 데이터 반영 여부를 리뷰(검수) 및 보정한 뒤 최종 본문을 원자적 In-place 저장한다.
         """
+        from app.loop_control import get_report_lock_registry
+
+        with get_report_lock_registry().acquire(report_id):
+            return self._update_report_with_wiki_docs_unlocked(
+                report_id=report_id,
+                docs_dir=docs_dir,
+                force_all_matched=force_all_matched,
+                reviewer=reviewer,
+            )
+
+    def _update_report_with_wiki_docs_unlocked(
+        self,
+        report_id: str,
+        docs_dir: Optional[Path] = None,
+        force_all_matched: bool = False,
+        reviewer: Optional[object] = None,
+    ) -> dict:
+        """ReportLockRegistry 배타 락 내부에서 실행되는 증분 업데이트 본체."""
         detail = self.get_report_detail(report_id)
         if not detail:
             raise RuntimeError(f"업데이트할 보고서 '{report_id}'를 찾을 수 없습니다.")
@@ -725,8 +799,8 @@ class TopicReportGenerator:
         if not target_file:
             raise RuntimeError(f"업데이트 대상 보고서를 찾을 수 없습니다: {report_id}")
 
-        target_file.write_text(cleaned_markdown, encoding="utf-8")
-        logger.info(f"보고서 증분 업데이트 In-place 저장 완료: {target_file}")
+        self._atomic_write_report(target_file, cleaned_markdown)
+        logger.info(f"보고서 증분 업데이트 원자적 In-place 저장 완료: {target_file}")
         self._sync_report_to_remote(target_file)
 
         first_heading = re.search(r'^#\s+(.+)$', cleaned_markdown, re.MULTILINE)
@@ -753,6 +827,35 @@ class TopicReportGenerator:
             saved_info["review"] = review_result
             saved_info["review_score"] = review_result.get("quality_score")
         return saved_info
+
+    def _try_generate_structured_markdown(self, prompt: str, topic: str) -> Optional[str]:
+        """STRUCTURED_REPORT_GENERATION=true 시 Pydantic StructuredTopicReport 스키마로 결정론적 조립을 시도한다."""
+        if os.getenv("STRUCTURED_REPORT_GENERATION", "false").strip().lower() not in ("1", "true", "yes", "on"):
+            return None
+        try:
+            from google.genai import types
+            from app.topic_models import StructuredTopicReport, assemble_markdown_from_structured_report
+
+            raw_json = self._call_gemini_api(
+                prompt + "\n\n반드시 StructuredTopicReport JSON 스키마로만 응답하십시오.",
+                log_subject=f"구조화 보고서 생성 ({topic})",
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=StructuredTopicReport,
+                    temperature=0.2,
+                ),
+            )
+            cleaned = re.sub(r'^```(?:json)?\s*', '', raw_json.strip())
+            cleaned = re.sub(r'\s*```$', '', cleaned).strip()
+            model_obj = StructuredTopicReport.model_validate_json(cleaned)
+            if not model_obj.sections:
+                return None
+            assembled = assemble_markdown_from_structured_report(model_obj)
+            logger.info(f"StructuredTopicReport 결정론적 조립 성공: {topic} ({len(assembled)}자)")
+            return assembled
+        except Exception as e:
+            logger.warning(f"StructuredTopicReport 생성 실패 (표준 마크다운 생성으로 폴백): {e}")
+            return None
 
     def generate_report(self, topic: str, docs_dir: Path, update_if_exists: bool = True, force: bool = False) -> dict:
         """지정된 주제에 대해 WikiDB를 검색하고 Gemini LLM을 통해 5대 목차 보고서를 생성한다.
@@ -790,10 +893,10 @@ class TopicReportGenerator:
         # 2. 프롬프트 구성
         prompt = self._build_prompt(topic, matched_docs)
 
-        # 3. Gemini LLM 호출
-        response_text = self._call_gemini_api(prompt, log_subject=f"보고서 신규 생성 ({topic})")
-
-
+        # 3. Gemini LLM 호출 (옵트인 구조화 출력 우선 시도 후 표준 마크다운 폴백)
+        response_text = self._try_generate_structured_markdown(prompt, topic)
+        if not response_text:
+            response_text = self._call_gemini_api(prompt, log_subject=f"보고서 신규 생성 ({topic})")
 
         # 4. 출처 정보 정리
         sources = [
@@ -801,12 +904,12 @@ class TopicReportGenerator:
             for d in matched_docs
         ]
 
-        # 5. 생성된 보고서를 WikiDB/reports/ 에 저장
+        # 5. 생성된 보고서를 WikiDB/reports/ 에 원자적 저장
         saved_info = self.save_report(topic=topic, markdown=response_text, sources=sources)
         return saved_info
 
     def save_report(self, topic: str, markdown: str, sources: list) -> dict:
-        """생성된 보고서를 마크다운 파일로 영구 저장하고 식별자 정보를 반환한다. 동일 주제어는 In-place 갱신한다."""
+        """생성된 보고서를 마크다운 파일로 원자적 영구 저장하고 식별자 정보를 반환한다. 동일 주제어는 In-place 갱신한다."""
         self.reports_dir.mkdir(parents=True, exist_ok=True)
         clean_topic = re.sub(r'[^a-zA-Z0-9가-힣_-]', '_', topic.strip()).strip('_')[:40]
 
@@ -831,9 +934,9 @@ class TopicReportGenerator:
         # 출처 중복 정규화 및 단일화 후처리 적용
         cleaned_markdown = self.deduplicate_citations(markdown)
 
-        # 저장
-        file_path.write_text(cleaned_markdown, encoding="utf-8")
-        logger.info(f"생성 보고서 저장 완료: {file_path}")
+        # 원자적 저장
+        self._atomic_write_report(file_path, cleaned_markdown)
+        logger.info(f"생성 보고서 원자적 저장 완료: {file_path}")
         self._sync_report_to_remote(file_path)
 
         first_heading = re.search(r'^#\s+(.+)$', cleaned_markdown, re.MULTILINE)
@@ -984,6 +1087,30 @@ class TopicReportGenerator:
             self._delete_report_from_remote(target_file.stem)
         return removed
 
+    @staticmethod
+    def _supports_kwarg(fn: object, kwarg: str) -> bool:
+        """함수가 특정 키워드 인자를 수용하는지 inspect.signature로 사전 검사한다(Mock.side_effect 포함)."""
+        import inspect
+        from unittest.mock import NonCallableMock
+
+        target = fn
+        if isinstance(target, NonCallableMock) and callable(getattr(target, "side_effect", None)):
+            target = target.side_effect
+
+        try:
+            sig = inspect.signature(target)
+        except (TypeError, ValueError):
+            return False
+        for name, param in sig.parameters.items():
+            if name == kwarg and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                return True
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+        return False
+
     def _build_refine_prompt(
         self,
         current_markdown: str,
@@ -995,6 +1122,8 @@ class TopicReportGenerator:
         """기존 보고서 내용, 기존 작성분의 근거 위키 문서 데이터, 리뷰어 피드백, 신규 등재 문헌을 결합하여
         데이터 최신성 및 논리적 정합성을 사전 리뷰한 뒤 보정하는 전용 프롬프트를 구성한다.
         """
+        from app.prompt_security import UNTRUSTED_CONTEXT_POLICY, wrap_untrusted_context
+
         defects_str = "\n".join(f"- {d}" for d in feedback.get("defects", []))
         suggestions_str = "\n".join(
             f"- {s}" for s in (feedback.get("actionable_suggestions") or feedback.get("improvement_orders") or [])
@@ -1002,20 +1131,34 @@ class TopicReportGenerator:
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
         if not existing_context_str.strip():
-            existing_context_str = "(기존 보고서 본문에 이미 수록된 출처 및 정량 데이터를 기존 근거 기준으로 삼으십시오.)"
+            wrapped_existing = "(기존 보고서 본문에 이미 수록된 출처 및 정량 데이터를 기존 근거 기준으로 삼으십시오.)"
+        else:
+            wrapped_existing = wrap_untrusted_context(
+                existing_context_str,
+                tag_name="untrusted_context",
+                attrs={"role": "existing_basis"},
+            )
 
         if not fresh_context_str.strip():
-            fresh_context_str = "(보고서 최초 작성 이후 신규 등재된 추가 문헌이 없습니다. 기존 지적 결함 보정에 집중하십시오.)"
+            wrapped_fresh = "(보고서 최초 작성 이후 신규 등재된 추가 문헌이 없습니다. 기존 지적 결함 보정에 집중하십시오.)"
+        else:
+            wrapped_fresh = wrap_untrusted_context(
+                fresh_context_str,
+                tag_name="untrusted_context",
+                attrs={"role": "new_candidates"},
+            )
 
         prompt = f"""당신은 첨단 산업 기술 및 시장 분석 수석 감수위원입니다.
 아래에 제공된 기존 보고서를 정밀 검토하고, 독립 품질 감사 에이전트가 지적한 결함(Defects)과 개선 권고사항, [기존 작성분의 근거가 되는 위키 문서 데이터], 그리고 보고서 최초 생성 이후 지식 DB에 새롭게 등재된 최신 원본 문서 데이터를 완벽히 융합하여 기존의 충실한 분석을 온전히 보존하면서 지적된 결함 섹션만을 정밀 보정하십시오.
 마구잡이로 내용을 단순 증분하는 것을 엄격히 금지하며, 반드시 **데이터의 실제 최신성 여부와 기술-시장 간 논리적 정합성을 먼저 리뷰(검증)**한 후 본문을 보정하십시오.
 
+{UNTRUSTED_CONTEXT_POLICY}
+
 [기존 작성 보고서 원본]
 {current_markdown}
 
 [기존 작성분의 근거가 되는 위키 문서 데이터 (Existing Basis Data)]
-{existing_context_str}
+{wrapped_existing}
 
 [감수 에이전트 지적 결함 목록]
 {defects_str}
@@ -1024,7 +1167,7 @@ class TopicReportGenerator:
 {suggestions_str}
 
 [보고서 생성 이후 WikiDB에 신규 등재된 최신 원본 데이터]
-{fresh_context_str}
+{wrapped_fresh}
 
 [본문 보정 전 필수 수행: 데이터 최신성 및 논리적 정합성 3단계 사전 리뷰 프로토콜 (Pre-Refine Review Protocol)]
 - **Step 1. 데이터 최신성 및 기준 연도 정밀 리뷰 (Recency & Base-Year Verification)**:
@@ -1066,21 +1209,167 @@ class TopicReportGenerator:
 """
         return prompt
 
+    @staticmethod
+    def _identify_patchable_sections(
+        current_md: str,
+        feedback: dict,
+        has_fresh_context: bool,
+    ) -> Optional[list[int]]:
+        """결함이 특정 1~2개 섹션에 국한되어 섹션 단위 외과적 패치가 가능한지 판별한다."""
+        if has_fresh_context or not feedback:
+            return None
+
+        checklist = feedback.get("checklist") or {}
+        if checklist.get("structure_valid") is False or checklist.get("tone_valid") is False:
+            return None
+
+        from app.topic_models import split_report_sections
+
+        slots = split_report_sections(current_md)
+        if not all(str(n) in slots for n in (1, 2, 3, 4, 5)):
+            return None
+
+        defects = feedback.get("defects") or []
+        if not defects:
+            return None
+
+        # 모든 결함 문장이 명확히 특정 장 번호(1~5장)를 지목하는 경우에만 국소 패치 대상으로 인정
+        section_nums: set[int] = set()
+        for defect in defects:
+            found = {int(m) for m in re.findall(r"([1-5])장", str(defect))}
+            if not found:
+                return None
+            section_nums.update(found)
+
+        if 1 <= len(section_nums) <= 2:
+            return sorted(section_nums)
+        return None
+
+    def _try_surgical_section_patch(
+        self,
+        current_md: str,
+        topic: str,
+        report_id: str,
+        target_sections: list[int],
+        feedback: dict,
+        existing_context_str: str = "",
+        usage_collector: Optional[dict] = None,
+        trace_id: Optional[str] = None,
+        deadline_monotonic: Optional[float] = None,
+    ) -> Optional[str]:
+        """결함이 국한된 1~2개 섹션만 JSON 구조화 패치로 재생성해 미수정 섹션을 100% 원형 보존한다."""
+        from google.genai import types
+        from app.prompt_security import UNTRUSTED_CONTEXT_POLICY, wrap_untrusted_context
+        from app.topic_models import SectionPatchResponse, apply_section_patches, split_report_sections
+
+        slots = split_report_sections(current_md)
+        target_blocks = "\n\n---\n\n".join(
+            f"[대상 섹션 {n}장 원문]\n{slots.get(str(n), '')}" for n in target_sections
+        )
+        defects_str = "\n".join(f"- {d}" for d in feedback.get("defects", []))
+        suggestions_str = "\n".join(
+            f"- {s}" for s in (feedback.get("actionable_suggestions") or feedback.get("improvement_orders") or [])
+        )
+        wrapped_ctx = (
+            wrap_untrusted_context(existing_context_str, tag_name="untrusted_context", attrs={"role": "existing_basis"})
+            if existing_context_str.strip()
+            else "(기존 보고서 원문의 근거를 유지하십시오.)"
+        )
+
+        patch_prompt = f"""당신은 첨단 산업 기술·시장 보고서 외과적 보정 전문가입니다.
+전체 보고서를 재작성하지 말고, 아래 지정된 결함 섹션({', '.join(f'{n}장' for n in target_sections)})만 정밀 보정하여 순수 JSON으로 반환하십시오.
+
+{UNTRUSTED_CONTEXT_POLICY}
+
+[주제어]: {topic}
+
+[수정 대상 섹션 원문]
+{target_blocks}
+
+[지적 결함]
+{defects_str}
+
+[개선 요구사항]
+{suggestions_str}
+
+[근거 컨텍스트]
+{wrapped_ctx}
+
+규칙:
+1. 각 패치 섹션의 `content`는 반드시 `## N. 제목` 헤더부터 해당 섹션 끝까지 완전한 마크다운으로 작성하십시오.
+2. 마크다운 표 앞뒤에는 반드시 빈 줄(개행 2개)을 두고, 기존 유효 이미지 링크와 `<출처: [...]>` 태그를 보존하십시오.
+3. 반드시 아래 JSON 형식으로만 응답하십시오:
+{{
+  "patched_sections": [
+    {{"section_number": {target_sections[0]}, "content": "## {target_sections[0]}. ..."}}
+  ],
+  "new_sources": [],
+  "new_footnotes": []
+}}
+"""
+        try:
+            call_kwargs: dict = {
+                "prompt": patch_prompt,
+                "log_subject": f"섹션 외과적 패치({report_id}, {target_sections}장)",
+            }
+            if self._supports_kwarg(self._call_gemini_api, "config"):
+                call_kwargs["config"] = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.2,
+                )
+            if self._supports_kwarg(self._call_gemini_api, "usage_collector"):
+                call_kwargs["usage_collector"] = usage_collector
+            if self._supports_kwarg(self._call_gemini_api, "trace_id"):
+                call_kwargs["trace_id"] = trace_id
+            if self._supports_kwarg(self._call_gemini_api, "deadline_monotonic"):
+                call_kwargs["deadline_monotonic"] = deadline_monotonic
+
+            raw_resp = self._call_gemini_api(**call_kwargs)
+            cleaned = re.sub(r'^```(?:json)?\s*', '', raw_resp.strip())
+            cleaned = re.sub(r'\s*```$', '', cleaned).strip()
+
+            if cleaned.startswith("{"):
+                patch_obj = SectionPatchResponse.model_validate_json(cleaned)
+                if patch_obj.patched_sections:
+                    merged = apply_section_patches(current_md, patch_obj)
+                    logger.info(
+                        f"✂️ [섹션 외과적 패치 성공] {report_id}: {target_sections}장만 정밀 치환 (미수정 섹션 100% 보존)"
+                    )
+                    return merged
+
+            # 테스트 목 등에서 전체 마크다운 보고서를 직접 반환한 경우 추가 LLM 호출 없이 그대로 수용
+            if raw_resp.lstrip().startswith("# ") and "## 1." in raw_resp and "## 5." in raw_resp:
+                return raw_resp
+
+            logger.info(f"섹션 패치 응답이 JSON 스키마가 아니므로 전체 보정으로 폴백합니다 ({report_id}).")
+            return None
+        except Exception as patch_err:
+            logger.warning(f"섹션 외과적 패치 실패 (전체 보정으로 폴백): {patch_err}")
+            return None
+
     def refine_report(
         self,
         report_id: str,
         feedback: dict,
-        docs_dir: Optional[Path] = None
+        docs_dir: Optional[Path] = None,
+        commit_to_disk: bool = True,
+        override_current_md: Optional[str] = None,
+        preloaded_matched_docs: Optional[list[dict]] = None,
+        usage_collector: Optional[dict] = None,
+        trace_id: Optional[str] = None,
+        deadline_monotonic: Optional[float] = None,
     ) -> dict:
         """기존 보고서, 기존 작성분의 근거 위키 문서 데이터, 리뷰 피드백, 신규 등재 문헌을 기반으로
-        논리적 정합성 및 최신성을 대조·보정하고 In-place 덮어쓰기 저장한다.
+        논리적 정합성 및 최신성을 대조·보정한다.
+
+        commit_to_disk=False 시 디스크/원격 저장 없이 스테이징 결과만 반환한다(반추 루프 원자적 커밋용).
         """
         detail = self.get_report_detail(report_id)
         if not detail:
             raise RuntimeError(f"보정할 보고서 '{report_id}'를 찾을 수 없습니다.")
 
         topic = detail.get("topic") or report_id
-        current_md = detail["content"]
+        current_md = override_current_md if override_current_md is not None else detail["content"]
         report_mtime = detail.get("modified_time", 0.0)
 
         # 보고서 기존 근거 문서 데이터 및 생성/수정 시점 이후 신규 등재 문서 분리 추출
@@ -1088,69 +1377,103 @@ class TopicReportGenerator:
         fresh_context_str = ""
         existing_context_str = ""
 
-        if target_docs_dir.exists():
+        matched_docs_source = preloaded_matched_docs
+        if matched_docs_source is None and target_docs_dir.exists():
             try:
-                latest_matched_docs = search_relevant_sections(topic, target_docs_dir, top_k=7)
-                fresh_context_parts = []
-                existing_context_parts = []
-                for doc in latest_matched_docs:
-                    is_newer = doc.get("mtime", 0.0) > report_mtime
-                    is_unseen = doc["doc_id"] not in current_md and doc["title"] not in current_md
-
-                    if is_newer or is_unseen:
-                        for sec in doc.get("sections", [])[:3]:
-                            img_desc = ""
-                            if sec.images:
-                                img_lines = [
-                                    f"  * 사용가능 이미지: ![{img['alt']}]({img['url']})"
-                                    for img in sec.images[:2]
-                                ]
-                                img_desc = "\n" + "\n".join(img_lines)
-                            table_desc = (
-                                f"\n[신규 핵심 데이터 표]:\n" + "\n\n".join(sec.tables[:1])
-                                if sec.tables else ""
-                            )
-                            smart_body = self._extract_smart_section_text(getattr(sec, "text", ""), max_chars=2000)
-                            fresh_context_parts.append(
-                                f"### [신규 등재 문서: {doc['title']}] - 섹션: {sec.heading}\n"
-                                f"출처 문서 ID: `{doc['doc_id']}`\n"
-                                f"본문 데이터:\n{smart_body}\n"
-                                f"{table_desc}\n"
-                                f"{img_desc}\n"
-                            )
-                    else:
-                        for sec in doc.get("sections", [])[:3]:
-                            table_desc = (
-                                f"\n[기존 근거 핵심 표]:\n" + "\n\n".join(sec.tables[:1])
-                                if getattr(sec, "tables", None) else ""
-                            )
-                            smart_body = self._extract_smart_section_text(getattr(sec, "text", ""), max_chars=1800)
-                            existing_context_parts.append(
-                                f"### [기존 작성분 근거 문서: {doc['title']}] - 섹션: {sec.heading}\n"
-                                f"출처 문서 ID: `{doc['doc_id']}`\n"
-                                f"본문 데이터:\n{smart_body}\n"
-                                f"{table_desc}\n"
-                            )
-
-                if fresh_context_parts:
-                    fresh_context_str = "\n---\n".join(fresh_context_parts)
-                    logger.info(f"보고서 보정 시 신규 등재 지식 {len(fresh_context_parts)}개 섹션 감지 및 주입")
-                if existing_context_parts:
-                    existing_context_str = "\n---\n".join(existing_context_parts)
-                    logger.info(f"보고서 보정 시 기존 작성분 근거 지식 {len(existing_context_parts)}개 섹션 대조 주입")
+                matched_docs_source = search_relevant_sections(topic, target_docs_dir, top_k=7)
             except Exception as search_err:
                 logger.warning(f"보정 중 최신 지식 검색 오류 (기존 규칙으로 진행): {search_err}")
+                matched_docs_source = []
 
-        prompt = self._build_refine_prompt(
-            current_markdown=current_md,
-            topic=topic,
+        if matched_docs_source:
+            fresh_context_parts = []
+            existing_context_parts = []
+            for doc in matched_docs_source:
+                is_newer = doc.get("mtime", 0.0) > report_mtime
+                is_unseen = doc["doc_id"] not in current_md and doc["title"] not in current_md
+                pub_label = f" | 발행시기: {doc['published_date']}" if doc.get("published_date") else ""
+
+                if is_newer or is_unseen:
+                    for sec in doc.get("sections", [])[:3]:
+                        img_desc = ""
+                        if getattr(sec, "images", None):
+                            img_lines = [
+                                f"  * 사용가능 이미지: ![{img['alt']}]({img['url']})"
+                                for img in sec.images[:2]
+                            ]
+                            img_desc = "\n" + "\n".join(img_lines)
+                        table_desc = (
+                            f"\n[신규 핵심 데이터 표]:\n" + "\n\n".join(sec.tables[:1])
+                            if getattr(sec, "tables", None) else ""
+                        )
+                        smart_body = self._extract_smart_section_text(getattr(sec, "text", ""), max_chars=2000)
+                        fresh_context_parts.append(
+                            f"### [신규 등재 문서: {doc['title']}] - 섹션: {sec.heading}{pub_label}\n"
+                            f"출처 문서 ID: `{doc['doc_id']}`\n"
+                            f"본문 데이터:\n{smart_body}\n"
+                            f"{table_desc}\n"
+                            f"{img_desc}\n"
+                        )
+                else:
+                    for sec in doc.get("sections", [])[:3]:
+                        table_desc = (
+                            f"\n[기존 근거 핵심 표]:\n" + "\n\n".join(sec.tables[:1])
+                            if getattr(sec, "tables", None) else ""
+                        )
+                        smart_body = self._extract_smart_section_text(getattr(sec, "text", ""), max_chars=1800)
+                        existing_context_parts.append(
+                            f"### [기존 작성분 근거 문서: {doc['title']}] - 섹션: {sec.heading}{pub_label}\n"
+                            f"출처 문서 ID: `{doc['doc_id']}`\n"
+                            f"본문 데이터:\n{smart_body}\n"
+                            f"{table_desc}\n"
+                        )
+
+            if fresh_context_parts:
+                fresh_context_str = "\n---\n".join(fresh_context_parts)
+                logger.info(f"보고서 보정 시 신규 등재 지식 {len(fresh_context_parts)}개 섹션 감지 및 주입")
+            if existing_context_parts:
+                existing_context_str = "\n---\n".join(existing_context_parts)
+                logger.info(f"보고서 보정 시 기존 작성분 근거 지식 {len(existing_context_parts)}개 섹션 대조 주입")
+
+        # 국소 결함(1~2개 섹션)인 경우 섹션 단위 외과적 패치를 우선 시도하고, 불가/실패 시 전체 보정으로 폴백
+        response_text: Optional[str] = None
+        patch_targets = self._identify_patchable_sections(
+            current_md=current_md,
             feedback=feedback,
-            fresh_context_str=fresh_context_str,
-            existing_context_str=existing_context_str,
+            has_fresh_context=bool(fresh_context_str.strip()),
         )
+        if patch_targets:
+            response_text = self._try_surgical_section_patch(
+                current_md=current_md,
+                topic=topic,
+                report_id=report_id,
+                target_sections=patch_targets,
+                feedback=feedback,
+                existing_context_str=existing_context_str,
+                usage_collector=usage_collector,
+                trace_id=trace_id,
+                deadline_monotonic=deadline_monotonic,
+            )
 
-        # Gemini LLM 호출
-        response_text = self._call_gemini_api(prompt, log_subject=f"보고서 보정(Refine) ({report_id})")
+        if not response_text:
+            prompt = self._build_refine_prompt(
+                current_markdown=current_md,
+                topic=topic,
+                feedback=feedback,
+                fresh_context_str=fresh_context_str,
+                existing_context_str=existing_context_str,
+            )
+            call_kwargs: dict = {
+                "prompt": prompt,
+                "log_subject": f"보고서 보정(Refine) ({report_id})",
+            }
+            if self._supports_kwarg(self._call_gemini_api, "usage_collector"):
+                call_kwargs["usage_collector"] = usage_collector
+            if self._supports_kwarg(self._call_gemini_api, "trace_id"):
+                call_kwargs["trace_id"] = trace_id
+            if self._supports_kwarg(self._call_gemini_api, "deadline_monotonic"):
+                call_kwargs["deadline_monotonic"] = deadline_monotonic
+            response_text = self._call_gemini_api(**call_kwargs)
 
         # 퇴행 및 비정상 절단 방어 안전장치 (Safety Guardrail)
         required_headers = [
@@ -1183,15 +1506,21 @@ class TopicReportGenerator:
                 f"보정 결과가 비정상적으로 축소되었거나 필수 목차가 누락되어 기존 본문을 보존합니다 ({guardrail_msg})."
             )
 
-        # In-place 덮어쓰기 저장
         cleaned_markdown = self.deduplicate_citations(response_text)
         target_file = self._resolve_report_file(report_id)
         if not target_file:
             raise RuntimeError(f"보정 대상 보고서를 찾을 수 없습니다: {report_id}")
 
-        target_file.write_text(cleaned_markdown, encoding="utf-8")
-        logger.info(f"보고서 보정 In-place 덮어쓰기 완료: {target_file}")
-        self._sync_report_to_remote(target_file)
+        if commit_to_disk:
+            self._atomic_write_report(target_file, cleaned_markdown)
+            logger.info(f"보고서 보정 원자적 In-place 저장 완료: {target_file}")
+            self._sync_report_to_remote(target_file)
+            st = target_file.stat()
+            file_size = st.st_size
+            modified_time = st.st_mtime
+        else:
+            file_size = len(cleaned_markdown.encode("utf-8"))
+            modified_time = report_mtime
 
         first_heading = re.search(r'^#\s+(.+)$', cleaned_markdown, re.MULTILINE)
         title = first_heading.group(1).strip() if first_heading else detail["title"]
@@ -1203,10 +1532,11 @@ class TopicReportGenerator:
             "markdown": cleaned_markdown,
             "file_name": target_file.name,
             "file_path": str(target_file),
-            "file_size": target_file.stat().st_size,
+            "file_size": file_size,
             "created_at": detail.get("ingested_at"),
-            "modified_time": target_file.stat().st_mtime,
-            "is_synthesized": True
+            "modified_time": modified_time,
+            "is_synthesized": True,
+            "committed": commit_to_disk,
         }
 
     def refine_report_with_loop(
@@ -1216,140 +1546,256 @@ class TopicReportGenerator:
         reviewer: Optional[object] = None,
         max_iterations: int = 3,
         target_score: int = 90,
-        docs_dir: Optional[Path] = None
+        docs_dir: Optional[Path] = None,
+        progress_callback: Optional[object] = None,
+        budget: Optional[object] = None,
     ) -> dict:
-        """목표 품질 점수, 결함 0건, 그리고 원천 문서 대비 최신성·논리적 정합성 통과 시까지
-        최대 max_iterations회 자율 반추(Self-Reflection)하여 최적 버전을 수렴 도출한다.
+        """목표 품질 점수, 결함 0건, 최신성·논리적 정합성 통과 또는 예산/정체 조건 도달 시까지
+        배타 락 및 메모리 스테이징 버퍼 기반으로 자율 반추하여 최고 점수 본문만 최종 1회 원자적 커밋한다.
         """
-        current_feedback = dict(initial_feedback or {})
-        best_result: Optional[dict] = None
-        best_score: int = -1
-        last_result: Optional[dict] = None
+        import uuid
+        from app.loop_control import LoopBudget, StagnationTracker, get_report_lock_registry
+        from app.telemetry import get_telemetry_recorder
 
-        # 자체 품질 재검수 시 기존 근거 문서 + 신규 후보 문서 대조를 위한 컨텍스트 준비
-        target_docs_dir = docs_dir or (self.reports_dir.parent / "docs")
-        review_context_str = ""
-        valid_image_urls: list[str] = []
-        initial_detail = self.get_report_detail(report_id)
-        if initial_detail:
-            valid_image_urls.extend(re.findall(r'!\[.*?\]\(([^\)]+)\)', initial_detail.get("content", "")))
-            if target_docs_dir.exists():
+        active_budget = budget if isinstance(budget, LoopBudget) else LoopBudget(
+            max_iterations=max_iterations,
+            max_llm_calls=max(max_iterations * 2 + 2, 4),
+        )
+        effective_max_iter = min(max_iterations, active_budget.max_iterations) if max_iterations > 0 else active_budget.max_iterations
+        stagnation = StagnationTracker(patience=active_budget.stagnation_patience)
+        usage_collector: dict = {
+            "llm_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
+        }
+        trace_id = f"loop_{uuid.uuid4().hex[:10]}"
+
+        def _notify_progress(pct: int, msg: str) -> None:
+            if callable(progress_callback):
                 try:
-                    search_topic = initial_detail.get("topic") or report_id
-                    matched_docs = search_relevant_sections(search_topic, target_docs_dir, top_k=7)
-                    report_mtime = initial_detail.get("modified_time", 0.0)
-                    current_md = initial_detail.get("content", "")
-                    ctx_blocks = []
-                    for doc in matched_docs:
-                        doc_title = doc.get("title", doc.get("doc_id", "참고 문서"))
-                        doc_id = doc.get("doc_id", "")
-                        is_newer = doc.get("mtime", 0.0) > report_mtime
-                        is_unseen = doc_id not in current_md and doc_title not in current_md
-                        role_label = "신규/미반영 후보 문서" if (is_newer or is_unseen) else "기존 작성분 근거 문서"
-                        sec_texts = []
-                        for sec in doc.get("sections", []):
-                            heading = getattr(sec, "heading", "")
-                            text = getattr(sec, "text", "")
-                            images = getattr(sec, "images", [])
-                            if heading and text:
-                                sec_texts.append(f"### {heading}\n{text}")
-                            elif text:
-                                sec_texts.append(text)
-                            for img in (images or []):
-                                url = img.get("url") if isinstance(img, dict) else (img if isinstance(img, str) else None)
-                                if url and url not in valid_image_urls:
-                                    valid_image_urls.append(url)
-                        if sec_texts:
-                            ctx_blocks.append(f"## [{role_label}] {doc_title} (ID: {doc_id})\n" + "\n\n".join(sec_texts))
-                    review_context_str = "\n\n---\n\n".join(ctx_blocks).strip()
-                except Exception as ctx_err:
-                    logger.warning(f"자율 반추 루프 컨텍스트 구성 중 오류 (기본 검수로 진행): {ctx_err}")
+                    progress_callback(pct, msg)
+                except Exception:
+                    pass
 
-        logger.info(f"🔄 [자율 반추 수렴 루프 가동] 보고서: {report_id}, 최대 반복: {max_iterations}회, 목표 점수: {target_score}점")
+        with get_report_lock_registry().acquire(report_id):
+            current_feedback = dict(initial_feedback or {})
+            best_result: Optional[dict] = None
+            best_score: int = -1
+            last_result: Optional[dict] = None
+            iterations_run = 0
+            stop_reason = "max_iterations"
 
-        for iteration in range(1, max_iterations + 1):
-            logger.info(f"  ▶ [반추 턴 {iteration}/{max_iterations}] 보정 실행 중...")
-            try:
-                candidate = self.refine_report(
-                    report_id=report_id,
-                    feedback=current_feedback,
-                    docs_dir=docs_dir
-                )
-                last_result = candidate
-            except Exception as e:
-                logger.warning(f"  ⚠️ [반추 턴 {iteration}] 보정 실행 중 오류: {e}")
-                if best_result:
-                    break
-                raise
+            # 자체 품질 재검수 및 매 턴 보정용 문서를 루프 진입 시 단 1회만 프리로드(중복 검색 제거)
+            target_docs_dir = docs_dir or (self.reports_dir.parent / "docs")
+            review_context_str = ""
+            valid_image_urls: list[str] = []
+            valid_doc_ids: Optional[set[str]] = None
+            preloaded_matched_docs: list[dict] = []
+            working_md: Optional[str] = None
 
-            # 리뷰어가 제공된 경우 원천 근거 문서 대비 최신성/사실 정합성 및 논리적 정합성 심층 재검수
-            if reviewer and hasattr(reviewer, "review_report"):
-                try:
+            initial_detail = self.get_report_detail(report_id)
+            if initial_detail:
+                working_md = initial_detail.get("content", "")
+                valid_image_urls.extend(re.findall(r'!\[.*?\]\(([^\)]+)\)', working_md))
+                if target_docs_dir.exists():
+                    valid_doc_ids = {f.stem for f in target_docs_dir.glob("*.md") if not f.name.startswith(".")}
                     try:
-                        audit_res = reviewer.review_report(
-                            report_markdown=candidate["markdown"],
-                            topic=candidate["topic"],
-                            context=review_context_str if review_context_str else None,
-                            fresh_docs=[],
-                            valid_image_urls=valid_image_urls if valid_image_urls else None,
-                            deep_audit=bool(review_context_str),
-                        )
-                    except TypeError:
-                        audit_res = reviewer.review_report(
-                            report_markdown=candidate["markdown"],
-                            topic=candidate["topic"],
-                        )
+                        _notify_progress(20, "근거 위키 문서 및 시각 자산 컨텍스트 1회 프리로드 중...")
+                        search_topic = initial_detail.get("topic") or report_id
+                        preloaded_matched_docs = search_relevant_sections(search_topic, target_docs_dir, top_k=7)
+                        report_mtime = initial_detail.get("modified_time", 0.0)
+                        ctx_blocks = []
+                        for doc in preloaded_matched_docs:
+                            doc_title = doc.get("title", doc.get("doc_id", "참고 문서"))
+                            doc_id = doc.get("doc_id", "")
+                            is_newer = doc.get("mtime", 0.0) > report_mtime
+                            is_unseen = doc_id not in working_md and doc_title not in working_md
+                            role_label = "신규/미반영 후보 문서" if (is_newer or is_unseen) else "기존 작성분 근거 문서"
+                            pub_label = f" | 발행시기: {doc['published_date']}" if doc.get("published_date") else ""
+                            sec_texts = []
+                            for sec in doc.get("sections", []):
+                                heading = getattr(sec, "heading", "")
+                                text = getattr(sec, "text", "")
+                                images = getattr(sec, "images", [])
+                                if heading and text:
+                                    sec_texts.append(f"### {heading}\n{text}")
+                                elif text:
+                                    sec_texts.append(text)
+                                for img in (images or []):
+                                    url = img.get("url") if isinstance(img, dict) else (img if isinstance(img, str) else None)
+                                    if url and url not in valid_image_urls:
+                                        valid_image_urls.append(url)
+                            if sec_texts:
+                                ctx_blocks.append(
+                                    f"## [{role_label}] {doc_title} (ID: {doc_id}{pub_label})\n" + "\n\n".join(sec_texts)
+                                )
+                        review_context_str = "\n\n---\n\n".join(ctx_blocks).strip()
+                    except Exception as ctx_err:
+                        logger.warning(f"자율 반추 루프 컨텍스트 구성 중 오류 (기본 검수로 진행): {ctx_err}")
 
-                    score = audit_res.get("quality_score", 0)
-                    defects = audit_res.get("defects", [])
-                    checklist = audit_res.get("checklist", {})
-                    logic_and_fact_ok = (
-                        checklist.get("factuality_valid", True)
-                        and checklist.get("causality_valid", True)
-                    )
-                    logger.info(
-                        f"  📊 [반추 턴 {iteration} 결과] 품질 점수: {score}점, 잔여 결함: {len(defects)}건, "
-                        f"최신성·논리 정합성 통과: {logic_and_fact_ok}"
-                    )
+            supports_staging = self._supports_kwarg(self.refine_report, "commit_to_disk")
+            logger.info(
+                f"🔄 [자율 반추 수렴 루프 가동] 보고서: {report_id}, 최대 반복: {effective_max_iter}회, "
+                f"목표 점수: {target_score}점, 시간 예산: {active_budget.max_wall_seconds:.0f}초"
+            )
 
-                    if score > best_score:
-                        best_score = score
-                        best_result = candidate
-
-                    # 수렴 조건: 목표 점수 이상, 잔여 결함 0건, 그리고 사실/최신성 및 인과 논리 정합성 모두 통과
-                    if score >= target_score and len(defects) == 0 and logic_and_fact_ok:
-                        logger.info(f"  ✨ [수렴 완료] 목표 품질 및 논리·최신성 정합성 달성({score}점)으로 자율 반추 루프 조기 종료")
-                        break
-
-                    # 미달 시 차기 턴 피드백 구성 (새로운 제안사항 반영)
-                    current_feedback = {
-                        "checklist": checklist,
-                        "actionable_suggestions": audit_res.get("actionable_suggestions", []),
-                        "defects": defects,
-                    }
-                except Exception as audit_err:
-                    logger.warning(f"  ⚠️ [반추 턴 {iteration}] 자체 감사 중 오류: {audit_err}")
-                    best_result = candidate
+            for iteration in range(1, effective_max_iter + 1):
+                exhausted_reason = active_budget.check_exhausted(
+                    llm_calls=usage_collector["llm_calls"],
+                    total_tokens=usage_collector["total_tokens"],
+                )
+                if exhausted_reason:
+                    stop_reason = f"budget_exceeded:{exhausted_reason}"
+                    logger.warning(f"  ⏱️ [예산 상한 도달] 반추 턴 {iteration} 진입 전 조기 종료: {exhausted_reason}")
                     break
-            else:
-                # 리뷰어가 없는 경우 1회 보정으로 즉시 완료
-                best_result = candidate
-                break
 
-        final_res = best_result or last_result
-        if not final_res:
-            raise RuntimeError(f"보고서 '{report_id}' 자율 반추 보정에 실패했습니다.")
+                turn_pct = min(85, 25 + int(((iteration - 1) / max(1, effective_max_iter)) * 60))
+                _notify_progress(turn_pct, f"반추 턴 {iteration}/{effective_max_iter} 정밀 보정 실행 중...")
+                logger.info(f"  ▶ [반추 턴 {iteration}/{effective_max_iter}] 보정 실행 중...")
+                iterations_run = iteration
 
-        # 후속 반복에서 품질이 하락한 경우 최고 점수(best_result) 본문을 디스크에 복원 저장
-        if best_result is not None and last_result is not None and best_result is not last_result:
-            best_file = Path(best_result["file_path"]) if best_result.get("file_path") else self._resolve_report_file(report_id)
-            if best_file:
-                best_file.write_text(best_result["markdown"], encoding="utf-8")
-                self._sync_report_to_remote(best_file)
-                best_result["file_size"] = best_file.stat().st_size
-                best_result["modified_time"] = best_file.stat().st_mtime
-                logger.info(f"  ♻️ [최고 점수 버전 디스크 복원] {best_file.name} ({best_score}점)")
+                try:
+                    if supports_staging:
+                        candidate = self.refine_report(
+                            report_id=report_id,
+                            feedback=current_feedback,
+                            docs_dir=docs_dir,
+                            commit_to_disk=False,
+                            override_current_md=working_md,
+                            preloaded_matched_docs=preloaded_matched_docs,
+                            usage_collector=usage_collector,
+                            trace_id=trace_id,
+                            deadline_monotonic=active_budget.deadline_monotonic,
+                        )
+                    else:
+                        candidate = self.refine_report(
+                            report_id=report_id,
+                            feedback=current_feedback,
+                            docs_dir=docs_dir,
+                        )
+                    last_result = candidate
+                    working_md = candidate.get("markdown", working_md)
+                except Exception as e:
+                    logger.warning(f"  ⚠️ [반추 턴 {iteration}] 보정 실행 중 오류: {e}")
+                    if best_result:
+                        stop_reason = f"error_fallback:{type(e).__name__}"
+                        break
+                    raise
 
-        return final_res
+                # 리뷰어가 제공된 경우 원천 근거 문서 대비 최신성/사실 정합성 및 논리적 정합성 심층 재검수
+                if reviewer and hasattr(reviewer, "review_report"):
+                    try:
+                        review_kwargs: dict = {
+                            "report_markdown": candidate["markdown"],
+                            "topic": candidate["topic"],
+                            "context": review_context_str if review_context_str else None,
+                            "fresh_docs": [],
+                            "valid_image_urls": valid_image_urls if valid_image_urls else None,
+                            "deep_audit": bool(review_context_str),
+                        }
+                        if self._supports_kwarg(reviewer.review_report, "valid_doc_ids"):
+                            review_kwargs["valid_doc_ids"] = valid_doc_ids
+                        if self._supports_kwarg(reviewer.review_report, "usage_collector"):
+                            review_kwargs["usage_collector"] = usage_collector
+                        if self._supports_kwarg(reviewer.review_report, "deadline_monotonic"):
+                            review_kwargs["deadline_monotonic"] = active_budget.deadline_monotonic
+
+                        try:
+                            audit_res = reviewer.review_report(**review_kwargs)
+                        except TypeError:
+                            audit_res = reviewer.review_report(
+                                report_markdown=candidate["markdown"],
+                                topic=candidate["topic"],
+                            )
+
+                        score = audit_res.get("quality_score", 0)
+                        defects = audit_res.get("defects", [])
+                        checklist = audit_res.get("checklist", {})
+                        semantic_status = audit_res.get("semantic_audit_status", "skipped")
+                        logic_and_fact_ok = (
+                            checklist.get("factuality_valid", True)
+                            and checklist.get("causality_valid", True)
+                            and semantic_status != "unavailable"
+                        )
+                        logger.info(
+                            f"  📊 [반추 턴 {iteration} 결과] 품질 점수: {score}점, 잔여 결함: {len(defects)}건, "
+                            f"최신성·논리 정합성 통과: {logic_and_fact_ok}"
+                        )
+                        _notify_progress(
+                            min(90, turn_pct + 15),
+                            f"반추 턴 {iteration}/{effective_max_iter} 검수 완료 ({score}점, 결함 {len(defects)}건)",
+                        )
+
+                        if score > best_score:
+                            best_score = score
+                            best_result = candidate
+
+                        # 수렴 조건: 목표 점수 이상, 잔여 결함 0건, 그리고 사실/최신성 및 인과 논리 정합성 모두 통과
+                        if score >= target_score and len(defects) == 0 and logic_and_fact_ok:
+                            stagnation.record_turn(score, defects)
+                            stop_reason = "converged"
+                            logger.info(f"  ✨ [수렴 완료] 목표 품질 및 논리·최신성 정합성 달성({score}점)으로 자율 반추 루프 조기 종료")
+                            break
+
+                        # 정체/반복 결함 감지 시 불필요한 추가 턴 조기 중단
+                        is_stagnated, stag_reason = stagnation.record_turn(score, defects)
+                        if is_stagnated:
+                            stop_reason = f"stagnated:{stag_reason}"
+                            logger.info(f"  🛑 [정체 감지 조기 종료] {stag_reason} (최고점 {best_score}점 유지)")
+                            break
+
+                        # 미달 시 차기 턴 피드백 구성
+                        current_feedback = {
+                            "checklist": checklist,
+                            "actionable_suggestions": audit_res.get("actionable_suggestions", []),
+                            "defects": defects,
+                        }
+                    except Exception as audit_err:
+                        logger.warning(f"  ⚠️ [반추 턴 {iteration}] 자체 감사 중 오류: {audit_err}")
+                        if best_result is None:
+                            best_result = candidate
+                        stop_reason = f"audit_error:{type(audit_err).__name__}"
+                        break
+                else:
+                    # 리뷰어가 없는 경우 1회 보정으로 즉시 완료
+                    best_result = candidate
+                    stop_reason = "single_pass_no_reviewer"
+                    break
+
+            final_res = best_result or last_result
+            if not final_res:
+                raise RuntimeError(f"보고서 '{report_id}' 자율 반추 보정에 실패했습니다.")
+
+            # 스테이징 버퍼 최종 원자적 커밋 (또는 모킹 경로에서 품질 하락 시 best_result 디스크 복원)
+            needs_commit = (final_res.get("committed") is False) or (
+                best_result is not None and last_result is not None and best_result is not last_result
+            )
+            if needs_commit:
+                best_file = Path(final_res["file_path"]) if final_res.get("file_path") else self._resolve_report_file(report_id)
+                if best_file:
+                    self._atomic_write_report(best_file, final_res["markdown"])
+                    self._sync_report_to_remote(best_file)
+                    st = best_file.stat()
+                    final_res["file_size"] = st.st_size
+                    final_res["modified_time"] = st.st_mtime
+                    final_res["committed"] = True
+                    logger.info(f"  ✅ [최종 최고 점수 버전 단 1회 원자적 커밋] {best_file.name} ({best_score}점)")
+
+            loop_summary = get_telemetry_recorder().record_loop_summary(
+                trace_id=trace_id,
+                report_id=report_id,
+                iterations_run=iterations_run,
+                stop_reason=stop_reason,
+                score_trajectory=stagnation.score_trajectory,
+                elapsed_seconds=active_budget.elapsed_seconds(),
+                llm_calls=usage_collector["llm_calls"],
+                total_tokens=usage_collector["total_tokens"],
+                estimated_cost_usd=usage_collector["estimated_cost_usd"],
+            )
+            final_res["loop_telemetry"] = loop_summary
+            _notify_progress(95, f"자율 반추 완료 ({stop_reason}, 최고점 {best_score}점)")
+            return final_res
 
 

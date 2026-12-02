@@ -215,8 +215,14 @@ def generate_content_with_fallback(
     rate_limit_delay: float = 4.0,
     response_validator: Optional[Callable[[str], bool]] = None,
     heartbeat_cb: Optional[Callable[[], None]] = None,
+    usage_collector: Optional[dict[str, Any]] = None,
+    trace_id: Optional[str] = None,
+    deadline_monotonic: Optional[float] = None,
 ) -> tuple[Optional[str], Optional[Exception]]:
-    """다중 API 키 로테이션, 동적 모델 체인 및 429 쿨다운 재시도를 통합 수행한다."""
+    """다중 API 키 로테이션, 동적 모델 체인, 429 쿨다운 재시도 및 텔레메트리 기록을 통합 수행한다."""
+    import uuid
+    from app.telemetry import extract_usage_tokens, get_telemetry_recorder
+
     keys_to_try = list(api_keys) if api_keys else get_gemini_api_keys_list()
     if not keys_to_try:
         if injected_client is not None:
@@ -224,10 +230,36 @@ def generate_content_with_fallback(
         else:
             return None, ValueError("등록된 Gemini API 키가 없습니다. .env 파일의 GEMINI_API_KEY를 확인해 주십시오.")
 
+    active_trace_id = trace_id or f"tr_{uuid.uuid4().hex[:10]}"
+    recorder = get_telemetry_recorder()
     last_error: Optional[Exception] = None
     subject_label = f": {log_subject}" if log_subject else ""
+    fallback_count = 0
+
+    def _accumulate_usage(event: dict[str, Any]) -> None:
+        if usage_collector is None:
+            return
+        usage_collector["llm_calls"] = int(usage_collector.get("llm_calls", 0)) + 1
+        usage_collector["input_tokens"] = int(usage_collector.get("input_tokens", 0)) + int(event.get("input_tokens", 0))
+        usage_collector["output_tokens"] = int(usage_collector.get("output_tokens", 0)) + int(event.get("output_tokens", 0))
+        usage_collector["total_tokens"] = int(usage_collector.get("total_tokens", 0)) + int(event.get("total_tokens", 0))
+        usage_collector["estimated_cost_usd"] = round(
+            float(usage_collector.get("estimated_cost_usd", 0.0)) + float(event.get("estimated_cost_usd", 0.0)),
+            6,
+        )
+        if event.get("status") == "success":
+            usage_collector["last_model"] = event.get("model")
+
+    def _check_deadline() -> Optional[TimeoutError]:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            return TimeoutError(f"LLM 호출 전체 시간 예산(deadline) 초과{subject_label}")
+        return None
 
     for key_idx, current_key in enumerate(keys_to_try, 1):
+        dl_err = _check_deadline()
+        if dl_err is not None:
+            return None, dl_err
+
         if callable(heartbeat_cb):
             heartbeat_cb()
 
@@ -237,10 +269,16 @@ def generate_content_with_fallback(
 
         # 보조키(무료 티어) 사용 시 15 RPM 한도 초과 방지를 위한 호출 전 안전 대기
         if key_idx > 1 and pacing_delay > 0:
+            sleep_sec = pacing_delay
+            if deadline_monotonic is not None:
+                rem = deadline_monotonic - time.monotonic()
+                if rem <= 0:
+                    return None, TimeoutError(f"보조키 대기 전 시간 예산 초과{subject_label}")
+                sleep_sec = min(sleep_sec, rem)
             logger.info(
-                f"보조키(무료 티어 #{key_idx}) 사용 중: 15 RPM 한도 보호를 위해 {pacing_delay}초 대기..."
+                f"보조키(무료 티어 #{key_idx}) 사용 중: 15 RPM 한도 보호를 위해 {sleep_sec:.1f}초 대기..."
             )
-            time.sleep(pacing_delay)
+            time.sleep(sleep_sec)
 
         candidate_models = resolve_gemini_models(
             api_key=current_key,
@@ -249,52 +287,173 @@ def generate_content_with_fallback(
             is_injected_client=use_injected,
         )
 
-        def _invoke(model_name: str) -> Optional[str]:
+        def _invoke(model_name: str) -> tuple[Optional[str], int, int, int]:
             if config is not None:
                 resp = client.models.generate_content(model=model_name, contents=contents, config=config)
             else:
                 resp = client.models.generate_content(model=model_name, contents=contents)
+            in_tok, out_tok, tot_tok = extract_usage_tokens(resp)
             text = getattr(resp, "text", None) if resp else None
             if not text:
-                return None
+                return None, in_tok, out_tok, tot_tok
             if response_validator is not None and not response_validator(text):
-                return None
-            return text
+                return None, in_tok, out_tok, tot_tok
+            return text, in_tok, out_tok, tot_tok
 
         for model_name in candidate_models:
+            dl_err = _check_deadline()
+            if dl_err is not None:
+                return None, dl_err
+
             if callable(heartbeat_cb):
                 heartbeat_cb()
+
+            t0 = time.monotonic()
             try:
                 logger.info(f"Gemini 모델 '{model_name}' (키 #{key_idx}: {key_masked}) 호출 시도 중{subject_label}")
-                text = _invoke(model_name)
+                text, in_tok, out_tok, tot_tok = _invoke(model_name)
+                latency_ms = (time.monotonic() - t0) * 1000.0
                 if text:
+                    ev = recorder.record_llm_call(
+                        trace_id=active_trace_id,
+                        subject=log_subject or "gemini_call",
+                        model=model_name,
+                        key_index=key_idx,
+                        latency_ms=latency_ms,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        total_tokens=tot_tok,
+                        status="success",
+                        fallback_count=fallback_count,
+                    )
+                    _accumulate_usage(ev)
                     return text, None
+                ev = recorder.record_llm_call(
+                    trace_id=active_trace_id,
+                    subject=log_subject or "gemini_call",
+                    model=model_name,
+                    key_index=key_idx,
+                    latency_ms=latency_ms,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    total_tokens=tot_tok,
+                    status="empty_or_rejected",
+                    fallback_count=fallback_count,
+                )
+                _accumulate_usage(ev)
+                fallback_count += 1
             except Exception as e:
+                latency_ms = (time.monotonic() - t0) * 1000.0
                 last_error = e
                 if is_gemini_key_permanently_exhausted(e):
+                    ev = recorder.record_llm_call(
+                        trace_id=active_trace_id,
+                        subject=log_subject or "gemini_call",
+                        model=model_name,
+                        key_index=key_idx,
+                        latency_ms=latency_ms,
+                        input_tokens=0,
+                        output_tokens=0,
+                        total_tokens=0,
+                        status="exhausted",
+                        fallback_count=fallback_count,
+                        error_type=type(e).__name__,
+                    )
+                    _accumulate_usage(ev)
+                    fallback_count += 1
                     logger.warning(
                         f"Gemini API 키 #{key_idx}({key_masked}) 크레딧 소진 또는 인증 오류 감지 ({e}). "
                         f"다음 대체 키로 자동 전환을 시도합니다."
                     )
                     break
                 if is_gemini_rate_limited(e):
+                    ev = recorder.record_llm_call(
+                        trace_id=active_trace_id,
+                        subject=log_subject or "gemini_call",
+                        model=model_name,
+                        key_index=key_idx,
+                        latency_ms=latency_ms,
+                        input_tokens=0,
+                        output_tokens=0,
+                        total_tokens=0,
+                        status="rate_limited",
+                        fallback_count=fallback_count,
+                        error_type=type(e).__name__,
+                    )
+                    _accumulate_usage(ev)
+                    fallback_count += 1
+                    dl_err = _check_deadline()
+                    if dl_err is not None:
+                        return None, dl_err
                     logger.warning(
                         f"Gemini 모델 '{model_name}' (키 #{key_idx}) 일시적 속도 제한(429) 감지 → "
                         f"{rate_limit_delay}초 쿨다운 후 1회 재시도..."
                     )
                     if rate_limit_delay > 0:
-                        time.sleep(rate_limit_delay)
+                        sleep_sec = rate_limit_delay
+                        if deadline_monotonic is not None:
+                            rem = deadline_monotonic - time.monotonic()
+                            if rem <= 0:
+                                return None, TimeoutError(f"429 쿨다운 대기 전 시간 예산 초과{subject_label}")
+                            sleep_sec = min(sleep_sec, rem)
+                        time.sleep(sleep_sec)
+                    t_retry = time.monotonic()
                     try:
-                        retry_text = _invoke(model_name)
+                        retry_text, r_in, r_out, r_tot = _invoke(model_name)
+                        retry_ms = (time.monotonic() - t_retry) * 1000.0
                         if retry_text:
+                            ev_ok = recorder.record_llm_call(
+                                trace_id=active_trace_id,
+                                subject=log_subject or "gemini_call",
+                                model=model_name,
+                                key_index=key_idx,
+                                latency_ms=retry_ms,
+                                input_tokens=r_in,
+                                output_tokens=r_out,
+                                total_tokens=r_tot,
+                                status="success",
+                                fallback_count=fallback_count,
+                            )
+                            _accumulate_usage(ev_ok)
                             logger.info(f"Gemini 모델 '{model_name}' 429 쿨다운 재시도 성공{subject_label}")
                             return retry_text, None
                     except Exception as retry_e:
+                        retry_ms = (time.monotonic() - t_retry) * 1000.0
                         last_error = retry_e
+                        ev_fail = recorder.record_llm_call(
+                            trace_id=active_trace_id,
+                            subject=log_subject or "gemini_call",
+                            model=model_name,
+                            key_index=key_idx,
+                            latency_ms=retry_ms,
+                            input_tokens=0,
+                            output_tokens=0,
+                            total_tokens=0,
+                            status="error",
+                            fallback_count=fallback_count,
+                            error_type=type(retry_e).__name__,
+                        )
+                        _accumulate_usage(ev_fail)
+                        fallback_count += 1
                         logger.warning(
                             f"Gemini 모델 '{model_name}' 429 재시도 실패 ({retry_e}), 다음 모델로 폴백합니다."
                         )
                 else:
+                    ev = recorder.record_llm_call(
+                        trace_id=active_trace_id,
+                        subject=log_subject or "gemini_call",
+                        model=model_name,
+                        key_index=key_idx,
+                        latency_ms=latency_ms,
+                        input_tokens=0,
+                        output_tokens=0,
+                        total_tokens=0,
+                        status="error",
+                        fallback_count=fallback_count,
+                        error_type=type(e).__name__,
+                    )
+                    _accumulate_usage(ev)
+                    fallback_count += 1
                     logger.warning(
                         f"Gemini 모델 '{model_name}' (키 #{key_idx}) 호출 오류 ({e}), 다음 모델로 폴백합니다."
                     )

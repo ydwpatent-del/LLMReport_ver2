@@ -261,7 +261,7 @@ def test_deep_audit_detects_causality_flaw():
 
 
 def test_deep_audit_graceful_fallback_on_llm_exception():
-    """LLM 호출 중 예외(네트워크/API 오류) 발생 시 크래시 없이 안전하게 폴백(Graceful fallback)하는지 확인."""
+    """LLM 호출 중 예외(네트워크/API 오류) 발생 시 크래시 없이 Fail-Closed(unavailable, passed_all=False)로 처리하는지 확인."""
     from unittest.mock import MagicMock
 
     reviewer = ReportReviewAgent(api_key="mock_key")
@@ -272,10 +272,12 @@ def test_deep_audit_graceful_fallback_on_llm_exception():
     context = "유효한 컨텍스트 데이터"
     res = reviewer.review_report(PERFECT_MD, topic="칩렛", context=context, deep_audit=True)
 
-    assert res["checklist"]["factuality_valid"] is True
-    assert res["checklist"]["causality_valid"] is True
-    assert res["passed_all"] is True
-    assert len(res["defects"]) == 0
+    assert res["semantic_audit_status"] == "unavailable"
+    assert "factuality_valid" not in res["checklist"]
+    assert "causality_valid" not in res["checklist"]
+    assert res["checklist"]["semantic_audit_completed"] is False
+    assert res["passed_all"] is False
+    assert any("완료되지 않아" in d for d in res["defects"])
 
 
 def test_deep_audit_skipped_when_flag_false():

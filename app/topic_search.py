@@ -320,6 +320,68 @@ def parse_markdown_sections(md_text: str, doc_id: str, title: str) -> list[Secti
     flush_section()
     return sections
 
+def extract_document_published_date(content: str, filename: str = "") -> tuple[Optional[str], Optional[int]]:
+    """문서 헤더·상단 본문·파일명에서 실제 발행시기(YYYY-MM 또는 YYYY)와 연도를 추출한다.
+
+    파일 업로드 시각(mtime)에 의한 구형 문서 최신 착시를 방지하기 위해 2000년~(현재연도+1) 범위만 인정한다.
+    """
+    from datetime import datetime, timezone
+
+    max_year = datetime.now(timezone.utc).year + 1
+    header_sample = (content or "")[:2000]
+
+    def _valid_ym(y_str: str, m_str: Optional[str] = None) -> Optional[tuple[str, int]]:
+        try:
+            year = int(y_str)
+        except ValueError:
+            return None
+        if not (2000 <= year <= max_year):
+            return None
+        if m_str:
+            try:
+                month = int(m_str)
+                if 1 <= month <= 12:
+                    return f"{year:04d}-{month:02d}", year
+            except ValueError:
+                pass
+        return f"{year:04d}", year
+
+    # 1순위: 메타데이터 헤더 명시 날짜 (발행일/작성일/기준일/발간일)
+    meta_pat = re.search(
+        r"(?:발행일|작성일|기준일|발간일|발행연도|Date)[^\n:]*:\s*`?(20\d{2})(?:[.\-/년\s]+(\d{1,2}))?",
+        header_sample,
+        re.IGNORECASE,
+    )
+    if meta_pat:
+        res = _valid_ym(meta_pat.group(1), meta_pat.group(2))
+        if res:
+            return res
+
+    # 2순위: 문서 상단 명시적 날짜 표기 (단, '2030년 전망/예상' 등 미래 예측 표현 제외)
+    for m in re.finditer(r"(20\d{2})\s*[.\-/년]\s*(\d{1,2})(?:\s*[.\-/월])?", header_sample):
+        tail = header_sample[m.end() : m.end() + 12]
+        if re.search(r"전망|예상|목표|\(E\)", tail, re.IGNORECASE):
+            continue
+        res = _valid_ym(m.group(1), m.group(2))
+        if res:
+            return res
+
+    # 3순위: 파일명 내 날짜 또는 연도 (예: 20260630, 2025_11, report_2024.pdf)
+    fname = filename or ""
+    fn_ymd = re.search(r"(?<!\d)(20\d{2})[.\-_]?(\d{2})(?:\d{2})?(?!\d)", fname)
+    if fn_ymd:
+        res = _valid_ym(fn_ymd.group(1), fn_ymd.group(2))
+        if res:
+            return res
+    fn_y = re.search(r"(?<!\d)(20\d{2})(?!\d)", fname)
+    if fn_y:
+        res = _valid_ym(fn_y.group(1))
+        if res:
+            return res
+
+    return None, None
+
+
 def search_relevant_sections(topic: str, docs_dir: Path, top_k: int = 5) -> list[dict]:
     """주제 키워드 및 시맨틱 임베딩을 결합하여 WikiDB 내 관련 마크다운 섹션 및 이미지를 랭킹하여 반환한다.
 
@@ -378,6 +440,7 @@ def search_relevant_sections(topic: str, docs_dir: Path, top_k: int = 5) -> list
 
         orig_match = re.search(r'원본 파일명\*\*:\s*`?([^`\r\n]+)`?', header_sample)
         orig_filename = orig_match.group(1).strip() if orig_match else ""
+        published_date, published_year = extract_document_published_date(content, orig_filename or md_file.name)
 
         # 정규화 타이틀 키 (공백, 특수문자, 괄호 등 제거)
         clean_title_key = re.sub(r'[\s_()\[\]\-\.]+', '', title).lower()
@@ -418,6 +481,8 @@ def search_relevant_sections(topic: str, docs_dir: Path, top_k: int = 5) -> list
                 "content": content,
                 "file_size": md_file.stat().st_size,
                 "mtime": md_file.stat().st_mtime,
+                "published_date": published_date,
+                "published_year": published_year,
                 "dedup_key": dedup_key
             }
 
@@ -493,6 +558,8 @@ def search_relevant_sections(topic: str, docs_dir: Path, top_k: int = 5) -> list
             "title": cand["title"],
             "file_path": cand["file_path"],
             "mtime": cand.get("mtime", 0.0),
+            "published_date": cand.get("published_date"),
+            "published_year": cand.get("published_year"),
             "score": cand["score"],
             "sections": relevant_sections
         })
@@ -870,6 +937,7 @@ def search_relevant_sections_with_profile(
 
         orig_match = re.search(r'원본 파일명\*\*:\s*`?([^`\r\n]+)`?', header_sample)
         orig_filename = orig_match.group(1).strip() if orig_match else ""
+        published_date, published_year = extract_document_published_date(content, orig_filename or md_file.name)
 
         clean_title_key = re.sub(r'[\s_()\[\]\-\.]+', '', title).lower()
         dedup_key = f"hash:{file_hash}" if file_hash else (f"file:{orig_filename.lower()}" if orig_filename else f"title:{clean_title_key}")
@@ -951,10 +1019,17 @@ def search_relevant_sections_with_profile(
                     doc_score = sim * 50.0
 
         # G. 최신성(Recency) 부스팅: 보고서 작성 시점(report_mtime) 이후 문서에 가산점 부여
+        # 단, 실제 발행연도(published_year)가 보고서 연도보다 2년 이상 과거인 구형 문헌의 업로드 착시는 차단한다.
         if doc_score > 0.0 and report_mtime > 0:
             if file_mtime > report_mtime:
-                doc_score *= 1.35  # 최신 문서에 35% 부스팅
-                doc_score += 30.0  # 기본 최신성 가산점 30점
+                from datetime import datetime, timezone
+                report_year = datetime.fromtimestamp(report_mtime, tz=timezone.utc).year
+                is_stale_publication = (
+                    published_year is not None and published_year <= (report_year - 2)
+                )
+                if not is_stale_publication:
+                    doc_score *= 1.35  # 최신 문서에 35% 부스팅
+                    doc_score += 30.0  # 기본 최신성 가산점 30점
 
         if doc_score > 0.0:
             doc_entry = {
@@ -965,6 +1040,8 @@ def search_relevant_sections_with_profile(
                 "content": content,
                 "file_size": file_size,
                 "mtime": file_mtime,
+                "published_date": published_date,
+                "published_year": published_year,
                 "dedup_key": dedup_key
             }
 
@@ -1038,6 +1115,8 @@ def search_relevant_sections_with_profile(
             "file_path": cand["file_path"],
             "score": cand["score"],
             "mtime": cand["mtime"],
+            "published_date": cand.get("published_date"),
+            "published_year": cand.get("published_year"),
             "sections": relevant_sections
         })
 

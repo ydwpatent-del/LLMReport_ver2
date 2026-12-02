@@ -34,13 +34,15 @@ class ReportReviewAgent:
     def _rule_based_audit(
         self,
         md: str,
-        valid_image_urls: Optional[list[str]] = None
+        valid_image_urls: Optional[list[str]] = None,
+        valid_doc_ids: Optional[set[str]] = None,
     ) -> tuple[dict, list[str], list[str]]:
         """정규식 및 휴리스틱 기반 초고속 룰베이스 품질 검수.
 
         Args:
             md: 검수할 보고서 마크다운 텍스트
             valid_image_urls: 허용된 이미지 URL 화이트리스트 목록 (선택 사항)
+            valid_doc_ids: WikiDB에 실존하는 문서 ID 집합 (선택 사항, 제공 시 유령 출처 적발)
 
         Returns:
             checklist: 6대 기준 충족 여부 딕셔너리
@@ -170,7 +172,7 @@ class ReportReviewAgent:
         else:
             checklist["images_valid"] = True
 
-        # 5. 출처 표기 무결성 점검
+        # 5. 출처 표기 무결성 및 실존 doc_id 결정론적 교차 검증
         has_inline_citations = bool(re.search(r'<출처:\s*\[[^>]+>', md))
 
         sec5_match = re.search(r'(?:^|\n)##\s*5\.\s*데이터\s*출처[\s\S]*', md)
@@ -185,6 +187,17 @@ class ReportReviewAgent:
         if not has_sec5_links:
             citation_defects.append("5장 데이터 출처 섹션에 유효한 문서 링크(- [문서제목](/api/documents/doc_id))가 없습니다.")
             suggestions.append("5장 데이터 출처 섹션에 참고한 WikiDB 문서 링크를 목록(- [제목](/api/documents/문서ID)) 형태로 명시하십시오.")
+
+        if valid_doc_ids is not None:
+            referenced_ids = re.findall(r'/api/documents/([^)\s#?]+)', md)
+            ghost_ids = sorted({rid.strip() for rid in referenced_ids if rid.strip() and rid.strip() not in valid_doc_ids})
+            if ghost_ids:
+                citation_defects.append(
+                    f"WikiDB에 실존하지 않는 유령 출처 문서 ID가 인용되었습니다: {', '.join(ghost_ids)}"
+                )
+                suggestions.append(
+                    "모든 인용 링크(/api/documents/...)는 실제 WikiDB에 등재된 유효 문서 ID만 사용하십시오."
+                )
 
         if not citation_defects:
             checklist["citations_valid"] = True
@@ -202,29 +215,36 @@ class ReportReviewAgent:
 
         return checklist, defects, suggestions
 
-    def _llm_semantic_audit(
-        self, report_markdown: str, topic: str, context: str
-    ) -> tuple[bool, bool, list[str], list[str]]:
-        """원본 컨텍스트 대조를 통한 LLM 시맨틱 검수 (수치/팩트 할루시네이션 및 3단계 인과 논리 감사).
-
-        Args:
-            report_markdown: 검수 대상 보고서 마크다운 텍스트
-            topic: 보고서의 주제어
-            context: 원본 참고 컨텍스트 데이터
+    def _llm_semantic_audit_detailed(
+        self,
+        report_markdown: str,
+        topic: str,
+        context: str,
+        usage_collector: Optional[dict] = None,
+        deadline_monotonic: Optional[float] = None,
+    ) -> tuple[str, Optional[bool], Optional[bool], list[str], list[str]]:
+        """원본 컨텍스트 대조를 통한 LLM 시맨틱 검수를 수행하고 완료 상태를 명시 반환한다.
 
         Returns:
-            tuple[bool, bool, list[str], list[str]]:
-                (factuality_valid, causality_valid, defects, suggestions)
+            tuple[str, Optional[bool], Optional[bool], list[str], list[str]]:
+                (status['completed'|'skipped'|'unavailable'], factuality_valid, causality_valid, defects, suggestions)
         """
         if not self.api_key or not self.client:
             logger.warning("Gemini API 키 또는 클라이언트가 설정되지 않아 LLM 시맨틱 감사를 건너뜁니다.")
-            return True, True, [], []
+            return "skipped", None, None, [], []
 
         if not context or not context.strip():
-            return True, True, [], []
+            return "skipped", None, None, [], []
+
+        from app.prompt_security import UNTRUSTED_CONTEXT_POLICY, wrap_untrusted_context
+
+        wrapped_context = wrap_untrusted_context(context, tag_name="untrusted_context", attrs={"role": "source_evidence"})
+        wrapped_report = wrap_untrusted_context(report_markdown, tag_name="untrusted_document", attrs={"role": "report_under_review"})
 
         prompt = f"""당신은 AI 생성 심층 기술/시장 분석 보고서의 사실 정합성, 데이터 최신성, 그리고 논리적 정합성을 검증하는 수석 감수위원입니다.
 제공된 [원본 컨텍스트 데이터](기존 작성분 근거 위키 문서 및 신규/후보 위키 문서)와 [검수 대상 보고서]를 엄밀하게 상호 대조하여 다음 2대 핵심 항목을 정밀 감사하십시오.
+
+{UNTRUSTED_CONTEXT_POLICY}
 
 [핵심 감사 기준]
 1. 사실 정합성, 위키 문서 그라운딩 및 데이터 최신성 검증 (Factuality, Wiki Grounding & Data Recency Verification):
@@ -241,10 +261,10 @@ class ReportReviewAgent:
 [주제어]: {topic}
 
 [원본 컨텍스트 데이터]:
-{context}
+{wrapped_context}
 
 [검수 대상 보고서]:
-{report_markdown}
+{wrapped_report}
 
 반드시 아래 JSON 형식으로만 응답하십시오 (추가 설명이나 마크다운 코드블록 없이 순수 JSON 객체만 반환):
 {{
@@ -274,13 +294,13 @@ class ReportReviewAgent:
                 injected_client=self.client if is_custom_client else None,
                 log_subject=f"ReportReviewAgent({topic})",
                 pacing_delay=0.0,
+                usage_collector=usage_collector,
+                deadline_monotonic=deadline_monotonic,
             )
 
             if not response_text:
-                logger.warning(f"LLM 시맨틱 감사 응답 생성 실패 (Graceful Fallback 적용): {last_error}")
-                return True, True, [], []
-
-
+                logger.warning(f"LLM 시맨틱 감사 응답 생성 실패 (Fail-Closed 적용): {last_error}")
+                return "unavailable", None, None, [], []
 
             raw_json = response_text.strip()
             raw_json = re.sub(r'^```(?:json)?\s*', '', raw_json)
@@ -302,11 +322,26 @@ class ReportReviewAgent:
             if isinstance(data.get("suggestions"), list):
                 suggestions.extend(str(s) for s in data["suggestions"])
 
-            return factuality_valid, causality_valid, defects, suggestions
+            return "completed", factuality_valid, causality_valid, defects, suggestions
 
         except Exception as e:
-            logger.warning(f"LLM 시맨틱 감사 처리 중 예외 발생 (Graceful Fallback 적용): {e}")
+            logger.warning(f"LLM 시맨틱 감사 처리 중 예외 발생 (Fail-Closed 적용): {e}")
+            return "unavailable", None, None, [], []
+
+    def _llm_semantic_audit(
+        self, report_markdown: str, topic: str, context: str
+    ) -> tuple[bool, bool, list[str], list[str]]:
+        """하위 호환용 4-튜플 시맨틱 감사 래퍼."""
+        status, f_valid, c_valid, defects, suggestions = self._llm_semantic_audit_detailed(
+            report_markdown=report_markdown,
+            topic=topic,
+            context=context,
+        )
+        if status == "completed":
+            return bool(f_valid), bool(c_valid), defects, suggestions
+        if status == "skipped":
             return True, True, [], []
+        return False, False, ["LLM 심층 감사가 일시적 오류로 완료되지 않았습니다."], []
 
     def review_report(
         self,
@@ -315,24 +350,16 @@ class ReportReviewAgent:
         context: Optional[str] = None,
         fresh_docs: Optional[list] = None,
         valid_image_urls: Optional[list[str]] = None,
-        deep_audit: bool = False
+        deep_audit: bool = False,
+        valid_doc_ids: Optional[set[str]] = None,
+        usage_collector: Optional[dict] = None,
+        deadline_monotonic: Optional[float] = None,
     ) -> dict:
-        """보고서 본문을 검수하여 체크리스트, 결함 목록, 개선 제안을 반환한다.
-
-        Args:
-            report_markdown: 검수할 보고서 마크다운 문자열
-            topic: 보고서의 주제어
-            context: 검색 컨텍스트 (선택 사항)
-            fresh_docs: 보고서 작성 이후 WikiDB에 신규 등재된 관련 문서 목록 (선택 사항)
-            valid_image_urls: 허용된 이미지 URL 화이트리스트 목록 (선택 사항)
-            deep_audit: LLM 기반 사실 정합성 및 인과 논리 심층 감사 여부 (기본값: False)
-
-        Returns:
-            dict: passed_all, checklist, defects, actionable_suggestions, fresh_docs 포함 결과
-        """
+        """보고서 본문을 검수하여 체크리스트, 결함 목록, 개선 제안 및 시맨틱 감사 상태를 반환한다."""
         checklist, defects, suggestions = self._rule_based_audit(
             report_markdown,
-            valid_image_urls=valid_image_urls
+            valid_image_urls=valid_image_urls,
+            valid_doc_ids=valid_doc_ids,
         )
 
         # 6. 신규 등재 지식 동기화 점검 (fresh_docs 제공 시)
@@ -352,17 +379,30 @@ class ReportReviewAgent:
             else:
                 checklist["fresh_knowledge_synced"] = True
 
-        # 7. 온디맨드 LLM 사실 정합성 및 인과 논리 심층 감사 (deep_audit=True 및 context 제공 시)
-        if deep_audit and context:
-            f_valid, c_valid, llm_defects, llm_suggestions = self._llm_semantic_audit(
+        # 7. 온디맨드 LLM 사실 정합성 및 인과 논리 심층 감사 (Fail-Closed 적용)
+        semantic_audit_status = "skipped"
+        if deep_audit and context and context.strip():
+            semantic_audit_status, f_valid, c_valid, llm_defects, llm_suggestions = self._llm_semantic_audit_detailed(
                 report_markdown=report_markdown,
                 topic=topic,
-                context=context
+                context=context,
+                usage_collector=usage_collector,
+                deadline_monotonic=deadline_monotonic,
             )
-            checklist["factuality_valid"] = f_valid
-            checklist["causality_valid"] = c_valid
-            defects.extend(llm_defects)
-            suggestions.extend(llm_suggestions)
+            if semantic_audit_status == "completed":
+                checklist["factuality_valid"] = bool(f_valid)
+                checklist["causality_valid"] = bool(c_valid)
+                defects.extend(llm_defects)
+                suggestions.extend(llm_suggestions)
+            elif semantic_audit_status == "unavailable":
+                # Fail-Closed: 감사 미완료 상태에서 허위로 factuality/causality 20점을 부여하지 않음
+                checklist["semantic_audit_completed"] = False
+                defects.append(
+                    "LLM 심층 감사가 일시적 오류로 완료되지 않아 사실·논리 정합성이 미검증 상태입니다."
+                )
+                suggestions.append(
+                    "네트워크 또는 API 키 상태를 확인한 뒤 심층 감사를 재실행해 사실·논리 정합성을 확정하십시오."
+                )
 
         # 8. 정량적 품질 점수(Quality Score 0~100) 산출
         base_weights = {
@@ -375,18 +415,23 @@ class ReportReviewAgent:
         }
         score = sum(weight for key, weight in base_weights.items() if checklist.get(key, False))
 
-        # 딥 감사 항목 반영 (활성화된 경우)
-        if "factuality_valid" in checklist:
+        # 딥 감사 항목 반영 (정상 완료된 경우에만 가산)
+        if semantic_audit_status == "completed" and "factuality_valid" in checklist:
             score = int(score * 0.8) + (10 if checklist.get("factuality_valid") else 0) + (10 if checklist.get("causality_valid") else 0)
 
         # 미해결 결함 1건당 5점 감점
         score = max(0, min(100, score - (len(defects) * 5)))
 
-        passed_all = all(checklist.values()) and len(defects) == 0
+        passed_all = (
+            all(checklist.values())
+            and len(defects) == 0
+            and semantic_audit_status != "unavailable"
+        )
 
         return {
             "passed_all": passed_all,
             "quality_score": score,
+            "semantic_audit_status": semantic_audit_status,
             "checklist": checklist,
             "defects": defects,
             "actionable_suggestions": suggestions,

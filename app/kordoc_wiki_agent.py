@@ -313,9 +313,17 @@ class KordocWikiAgent:
                             except Exception as e:
                                 logger.warning(f"청크 이미지 로드 실패 ({img_file.name}): {e}")
 
+                    from app.prompt_security import UNTRUSTED_CONTEXT_POLICY, wrap_untrusted_context
+
+                    wrapped_chunk = wrap_untrusted_context(
+                        chunk,
+                        tag_name="untrusted_document",
+                        attrs={"filename": original_filename, "part": part_label},
+                    )
                     text_prompt = (
                         f"다음은 '{original_filename}' ({part_label}) kordoc 1차 Raw 추출 데이터와 "
                         f"{'위에 첨부된 실제 이미지 파일들' if chunk_images else '이미지 참조 정보'}입니다.\n\n"
+                        f"{UNTRUSTED_CONTEXT_POLICY}\n\n"
                         f"[문서 메타데이터]\n"
                         f"- DOC_ID: {doc_id}\n"
                         f"- ORIGINAL_FILENAME: {original_filename}\n"
@@ -326,9 +334,7 @@ class KordocWikiAgent:
                         f"[이미지 에셋 경로 인덱스]\n"
                         f"{chunk_images_index}\n\n"
                         f"[kordoc Raw 추출 텍스트 ({part_label})]\n"
-                        f"```markdown\n"
-                        f"{chunk}\n"
-                        f"```\n\n"
+                        f"{wrapped_chunk}\n\n"
                         f"위 Raw 텍스트와 첨부 이미지를 모두 활용하여 kordoc-wiki-ingest 5대 원칙에 따라 "
                         f"100% 무삭제 완본 마크다운을 작성하십시오.\n"
                         f"★ [본문 연속성 및 인위적 분할 멘트 절대 금지]:\n"
@@ -714,7 +720,10 @@ class KordocWikiAgent:
                     config={"mime_type": "application/pdf", "display_name": safe_display_name}
                 )
 
-                for model_name in DEFAULT_GEMINI_MODELS:
+                from app.gemini_client import resolve_gemini_models
+                active_models = resolve_gemini_models(current_key, client=client)
+
+                for model_name in active_models:
                     try:
                         chat = client.chats.create(
                             model=model_name,

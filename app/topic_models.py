@@ -36,13 +36,31 @@ class FootnoteItem(BaseModel):
     definition: str = Field(description="용어 해설 내용")
 
 
+import re
+from datetime import datetime, timezone
+
+
 class StructuredTopicReport(BaseModel):
     """Gemini LLM이 생성하는 5대 표준 목차 구조화된 종합 보고서 최상위 모델."""
     title: str = Field(description="보고서 정식 명칭 (예: '양자 컴퓨팅 종합 기술 및 시장 분석 보고서')")
     topic: str = Field(description="보고서 주제어 (예: '양자 컴퓨팅')")
+    created_at: Optional[str] = Field(default=None, description="생성일시 UTC 문자열 (미지정 시 현재 UTC 시각 자동 채움)")
     sections: list[SectionBlock] = Field(default_factory=list, description="1장부터 5장까지의 순차적 섹션 블록")
     sources: list[str] = Field(default_factory=list, description="5장 데이터 출처에 수록될 원본 문서 마크다운 링크 목록")
     footnotes: list[FootnoteItem] = Field(default_factory=list, description="표준 GFM 각주 목록")
+
+
+class PatchedSection(BaseModel):
+    """섹션 단위 외과적 보정(Surgical Section Patch) 시 LLM이 반환하는 단일 섹션 패치 블록."""
+    section_number: int = Field(ge=1, le=5, description="패치 대상 목차 번호 (1~5)")
+    content: str = Field(description="해당 섹션의 완전한 마크다운 본문 (## N. 제목 헤더 포함)")
+
+
+class SectionPatchResponse(BaseModel):
+    """특정 결함 섹션만 외과적으로 치환하기 위한 구조화 패치 응답 스키마."""
+    patched_sections: list[PatchedSection] = Field(default_factory=list, description="보정된 섹션 목록")
+    new_sources: list[str] = Field(default_factory=list, description="5장 데이터 출처에 추가할 신규 출처 링크 목록")
+    new_footnotes: list[FootnoteItem] = Field(default_factory=list, description="최하단에 추가할 신규 GFM 각주 목록")
 
 
 def assemble_markdown_from_structured_report(report: StructuredTopicReport) -> str:
@@ -54,12 +72,13 @@ def assemble_markdown_from_structured_report(report: StructuredTopicReport) -> s
     - 각주 정의 최하단 분리 수록
     """
     lines: list[str] = []
+    created_str = (report.created_at or "").strip() or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     # 1. 메타데이터 헤더
     lines.append(f"# {report.title.strip()}")
     lines.append("> - **문서분류**: 🤖 AI 생성 주제 보고서 (Synthesized Report)")
     lines.append(f"> - **주제어**: {report.topic.strip()}")
-    lines.append(f"> - **생성일시**: {report.title}")  # 이후 상위에서 갱신 가능
+    lines.append(f"> - **생성일시**: {created_str}")
     lines.append("> - **기반 데이터**: WikiDB 지식 저장소 심층 합성")
     lines.append("")
     lines.append("---")
@@ -143,3 +162,92 @@ def assemble_markdown_from_structured_report(report: StructuredTopicReport) -> s
         lines.append("")
 
     return "\n".join(lines).strip() + "\n"
+
+
+def split_report_sections(markdown_text: str) -> dict[str, str]:
+    """5대 목차 마크다운 보고서를 header, 1~5 섹션, footnotes 슬롯으로 결정론적 분해한다."""
+    text = markdown_text or ""
+    # 최하단 각주 영역 분리 (--- 이후 ### 📌 각주 또는 첫 [^1]: 정의 블록)
+    footnotes_part = ""
+    body_part = text
+    fn_match = re.search(
+        r"(?:\n---\s*\n+)?(?:###\s*📌\s*각주[^\n]*\n+|\n(?=\[\^\d+\]:))",
+        text,
+    )
+    if fn_match:
+        body_part = text[: fn_match.start()].rstrip()
+        footnotes_part = text[fn_match.start() :].strip()
+
+    sec_matches = list(re.finditer(r"(?m)^##\s+([1-5])\.\s+[^\n]+", body_part))
+    if not sec_matches:
+        return {"header": body_part.strip(), "footnotes": footnotes_part}
+
+    slots: dict[str, str] = {"header": body_part[: sec_matches[0].start()].rstrip()}
+    for idx, m in enumerate(sec_matches):
+        sec_num = m.group(1)
+        start = m.start()
+        end = sec_matches[idx + 1].start() if idx + 1 < len(sec_matches) else len(body_part)
+        slots[sec_num] = body_part[start:end].strip()
+
+    if footnotes_part:
+        slots["footnotes"] = footnotes_part
+    return slots
+
+
+def apply_section_patches(original_md: str, patch: SectionPatchResponse) -> str:
+    """패치 대상 섹션만 정밀 치환하고 미수정 섹션·이미지·출처·각주를 100% 원형 보존해 재조립한다."""
+    slots = split_report_sections(original_md)
+    if not patch.patched_sections:
+        return original_md
+
+    # 필수 5대 섹션 중 패치 대상이 원문에 존재할 때만 외과적 치환 수행
+    for item in patch.patched_sections:
+        sec_key = str(item.section_number)
+        patched_body = (item.content or "").strip()
+        if not patched_body:
+            continue
+        # 패치 본문에 ## N. 헤더가 누락되었으면 기존 섹션의 첫 헤더 행을 보존해 부착
+        if not re.match(rf"^##\s+{item.section_number}\.", patched_body):
+            orig_sec = slots.get(sec_key, "")
+            first_line = orig_sec.splitlines()[0] if orig_sec else f"## {item.section_number}."
+            patched_body = f"{first_line}\n\n{patched_body}"
+        slots[sec_key] = patched_body
+
+    # 신규 출처 링크가 있으면 5장 말미에 중복 없이 병합
+    if patch.new_sources and "5" in slots:
+        sec5 = slots["5"]
+        additions = []
+        for src in patch.new_sources:
+            s_clean = src.strip()
+            if not s_clean:
+                continue
+            bullet = s_clean if s_clean.startswith("-") else f"- {s_clean}"
+            if bullet not in sec5:
+                additions.append(bullet)
+        if additions:
+            slots["5"] = sec5.rstrip() + "\n" + "\n".join(additions)
+
+    # 신규 각주가 있으면 각주 영역 말미에 중복 없이 병합
+    if patch.new_footnotes:
+        existing_fn = slots.get("footnotes", "")
+        fn_lines = []
+        for fn in patch.new_footnotes:
+            marker = f"[^{fn.index}]:"
+            if marker not in existing_fn:
+                fn_lines.append(f"[^{fn.index}]: **{fn.term.strip()}**: {fn.definition.strip()}")
+        if fn_lines:
+            if existing_fn:
+                slots["footnotes"] = existing_fn.rstrip() + "\n" + "\n".join(fn_lines)
+            else:
+                slots["footnotes"] = "---\n\n### 📌 각주 (Footnotes)\n\n" + "\n".join(fn_lines)
+
+    ordered_parts: list[str] = []
+    if slots.get("header"):
+        ordered_parts.append(slots["header"])
+    for n in ("1", "2", "3", "4", "5"):
+        if slots.get(n):
+            ordered_parts.append(slots[n])
+    if slots.get("footnotes"):
+        ordered_parts.append(slots["footnotes"])
+
+    return "\n\n".join(ordered_parts).strip() + "\n"

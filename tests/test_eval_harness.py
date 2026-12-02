@@ -67,6 +67,58 @@ def test_task_manager_submit_execution():
     assert final_task.result == {"data": 12345}
 
 
+def test_ci_golden_fixture_evaluation_harness():
+    """CI 환경에서 항상 실행되는 내장 골든 픽스처(정상 2건 + 네거티브 1건) 품질 평가 하네스를 검증한다."""
+    fixtures_dir = Path(__file__).parent / "fixtures" / "golden_reports"
+    valid_files = [
+        (
+            fixtures_dir / "golden_chiplet_valid.md",
+            "칩렛",
+            {"doc_chiplet_tech", "doc_chiplet_market"},
+            ["/api/assets/doc_chiplet_tech/arch_001.png"],
+        ),
+        (
+            fixtures_dir / "golden_hbm_valid.md",
+            "HBM",
+            {"doc_hbm_tech", "doc_hbm_market"},
+            ["/api/assets/doc_hbm_tech/hbm_stack.png"],
+        ),
+    ]
+    negative_file = fixtures_dir / "golden_flawed_negative.md"
+
+    reviewer = ReportReviewAgent()
+    valid_scores = []
+    for rep_path, topic, valid_ids, valid_imgs in valid_files:
+        assert rep_path.exists(), f"필수 골든 픽스처 누락: {rep_path}"
+        content = rep_path.read_text(encoding="utf-8")
+        audit = reviewer.review_report(
+            report_markdown=content,
+            topic=topic,
+            valid_image_urls=valid_imgs,
+            valid_doc_ids=valid_ids,
+        )
+        assert audit["passed_all"] is True, f"정상 골든 픽스처 통과 실패({rep_path.name}): {audit['defects']}"
+        assert audit["quality_score"] >= 90
+        valid_scores.append(audit["quality_score"])
+
+    assert sum(valid_scores) / len(valid_scores) >= 95.0
+
+    # 네거티브 픽스처: 표 파손, 유령 doc_id, 미승인 외부 이미지, AI 상투어 4종 결함 100% 적발 검증
+    assert negative_file.exists()
+    neg_audit = reviewer.review_report(
+        report_markdown=negative_file.read_text(encoding="utf-8"),
+        topic="결함검증",
+        valid_image_urls=["/api/assets/valid/chart.png"],
+        valid_doc_ids={"doc_real_001"},
+    )
+    assert neg_audit["passed_all"] is False
+    assert neg_audit["checklist"]["tables_valid"] is False
+    assert neg_audit["checklist"]["images_valid"] is False
+    assert neg_audit["checklist"]["citations_valid"] is False
+    assert neg_audit["checklist"]["tone_valid"] is False
+    assert any("ghost_doc_999" in d for d in neg_audit["defects"])
+
+
 def test_golden_reports_evaluation_benchmark():
     """WikiDB/reports에 축적된 골든 보고서들이 5대 필수 목차 및 고품질 평가 기준(80점 이상)을 만족하는지 검증한다."""
     reports_dir = Path("WikiDB/reports")
