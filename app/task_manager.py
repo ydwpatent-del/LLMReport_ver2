@@ -1,6 +1,7 @@
 """AI 에이전트 장기 실행 비동기 작업 큐 및 상태 관리 모듈."""
 
 import enum
+import inspect
 import logging
 import threading
 import time
@@ -33,6 +34,23 @@ class AgentTask(BaseModel):
     updated_at: float = Field(default_factory=time.time, description="최종 상태 갱신 타임스탬프")
 
 
+def _accepts_progress_callback(fn: Callable[..., Any]) -> bool:
+    """대상 함수가 progress_callback 키워드 인자를 수용하는지 시그니처로 사전 검사한다."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for name, param in sig.parameters.items():
+        if name == "progress_callback" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
 class TaskManager:
     """스레드 안전한 인메모리 비동기 작업 관리자."""
 
@@ -57,15 +75,16 @@ class TaskManager:
         )
 
         with self._lock:
-            # 이력 초과 시 완료/실패된 가장 오래된 작업부터 정리
-            if len(self._tasks) >= self._max_history:
+            # 이력 초과 시 완료/실패된 가장 오래된 작업부터 상한 이내로 반복 정리
+            while len(self._tasks) >= self._max_history:
                 finished_keys = [
                     tid for tid, t in self._tasks.items()
                     if t.status in (TaskStatus.COMPLETED, TaskStatus.FAILED)
                 ]
-                if finished_keys:
-                    oldest_key = min(finished_keys, key=lambda k: self._tasks[k].created_at)
-                    del self._tasks[oldest_key]
+                if not finished_keys:
+                    break
+                oldest_key = min(finished_keys, key=lambda k: self._tasks[k].created_at)
+                del self._tasks[oldest_key]
 
             self._tasks[task_id] = new_task
 
@@ -73,10 +92,10 @@ class TaskManager:
         return task_id
 
     def get_task(self, task_id: str) -> Optional[AgentTask]:
-        """특정 작업의 현재 상태를 반환한다."""
+        """특정 작업의 현재 상태 깊은 사본을 반환한다."""
         with self._lock:
             task = self._tasks.get(task_id)
-            return task.model_copy() if task else None
+            return task.model_copy(deep=True) if task else None
 
     def update_task(
         self,
@@ -145,24 +164,21 @@ class TaskManager:
         **kwargs: Any
     ) -> None:
         """작업 풀에 함수 실행을 위임하고 비동기 수명주기를 관리한다."""
+        pass_cb = _accepts_progress_callback(target_fn) and "progress_callback" not in kwargs
+
         def _runner():
+            """백그라운드 워커 스레드에서 대상 함수를 단 1회 안전하게 실행한다."""
             self.update_task(task_id, 10, "작업 실행을 시작합니다.", TaskStatus.RUNNING)
             try:
-                # 콜백 함수 주입이 가능한 경우 주입, 아니면 일반 실행
-                result = target_fn(
-                    *args,
-                    progress_callback=lambda p, msg: self.update_task(task_id, p, msg),
-                    **kwargs
-                )
-                self.complete_task(task_id, result if isinstance(result, dict) else {"data": result})
-            except TypeError:
-                # target_fn이 progress_callback 인자를 받지 않는 일반 함수인 경우
-                try:
+                if pass_cb:
+                    result = target_fn(
+                        *args,
+                        progress_callback=lambda p, msg: self.update_task(task_id, p, msg),
+                        **kwargs
+                    )
+                else:
                     result = target_fn(*args, **kwargs)
-                    self.complete_task(task_id, result if isinstance(result, dict) else {"data": result})
-                except Exception as inner_err:
-                    logger.exception(f"작업 실행 실패 ({task_id}): {inner_err}")
-                    self.fail_task(task_id, str(inner_err))
+                self.complete_task(task_id, result if isinstance(result, dict) else {"data": result})
             except Exception as e:
                 logger.exception(f"작업 실행 실패 ({task_id}): {e}")
                 self.fail_task(task_id, str(e))
@@ -172,11 +188,23 @@ class TaskManager:
 
 # 전역 싱글톤 인스턴스 및 의존성 주입 프로바이더
 _default_task_manager: Optional[TaskManager] = None
+_task_manager_lock = threading.Lock()
 
 
 def get_task_manager() -> TaskManager:
-    """TaskManager 의존성 주입 프로바이더."""
+    """TaskManager 스레드 안전 의존성 주입 프로바이더."""
     global _default_task_manager
     if _default_task_manager is None:
-        _default_task_manager = TaskManager()
+        with _task_manager_lock:
+            if _default_task_manager is None:
+                _default_task_manager = TaskManager()
     return _default_task_manager
+
+
+def reset_task_manager_cache() -> None:
+    """전역 TaskManager 싱글톤 캐시를 초기화한다(테스트 환경 격리용)."""
+    global _default_task_manager
+    with _task_manager_lock:
+        if _default_task_manager is not None:
+            _default_task_manager._executor.shutdown(wait=False)
+            _default_task_manager = None

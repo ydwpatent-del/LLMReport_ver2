@@ -255,49 +255,26 @@ class ReportReviewAgent:
 }}
 """
         try:
-            model_names = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash", "gemini-flash-latest"]
-            response_text = None
-            last_error = None
+            from app.gemini_client import generate_content_with_fallback
 
             keys_to_try = self.api_keys or ([self.api_key] if self.api_key else [])
-            for key_idx, current_key in enumerate(keys_to_try, 1):
-                if self.client and hasattr(self.client, "models") and "Mock" in self.client.__class__.__name__:
-                    client = self.client
-                else:
-                    client = genai.Client(api_key=current_key)
-                key_masked = f"{current_key[:8]}...{current_key[-4:]}" if len(current_key) > 12 else "key"
-                key_failed = False
-
-                for model_name in model_names:
-                    try:
-                        response = client.models.generate_content(
-                            model=model_name,
-                            contents=prompt,
-                            config=types.GenerateContentConfig(
-                                response_mime_type="application/json",
-                                temperature=0.1
-                            )
-                        )
-                        if response and response.text:
-                            response_text = response.text
-                            break
-                    except Exception as e:
-                        last_error = e
-                        if is_gemini_key_permanently_exhausted(e):
-                            logger.warning(
-                                f"Gemini API 키 #{key_idx}({key_masked}) 크레딧 소진 또는 인증 오류 감지 ({e}). "
-                                f"다음 대체 키로 자동 전환을 시도합니다."
-                            )
-                            key_failed = True
-                            break  # 해당 키는 즉시 중단하고 다음 키로
-                        else:
-                            logger.warning(f"Gemini 모델 '{model_name}' (키 #{key_idx}) 호출 오류 ({e}), 다음 모델로 폴백합니다.")
-
-                if response_text:
-                    break
-                if not key_failed:
-                    # 키 문제가 아니라 모델 문제로 전부 실패한 경우에도 다음 키가 있으면 시도
-                    pass
+            # 테스트 등에서 외부 주입된 커스텀 클라이언트가 있으면 그대로 활용
+            is_custom_client = (
+                self.client is not None
+                and hasattr(self.client, "models")
+                and not isinstance(self.client, genai.Client)
+            )
+            response_text, last_error = generate_content_with_fallback(
+                contents=prompt,
+                api_keys=keys_to_try,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                ),
+                injected_client=self.client if is_custom_client else None,
+                log_subject=f"ReportReviewAgent({topic})",
+                pacing_delay=0.0,
+            )
 
             if not response_text:
                 logger.warning(f"LLM 시맨틱 감사 응답 생성 실패 (Graceful Fallback 적용): {last_error}")

@@ -2,14 +2,38 @@
 
 import pytest
 from app.config import reset_settings_cache
+from app.gdrive_storage import reset_gdrive_storage_cache
+from app.task_manager import reset_task_manager_cache
+from app.topic_router import reset_topic_router_caches
+from app.gemini_client import reset_model_discovery_cache
+
+
+def _reset_all_caches() -> None:
+    """테스트 간 상태 오염을 방지하기 위해 모든 전역 싱글톤 및 캐시를 초기화한다."""
+    reset_settings_cache()
+    reset_gdrive_storage_cache()
+    reset_task_manager_cache()
+    reset_topic_router_caches()
+    reset_model_discovery_cache()
+
 
 @pytest.fixture(autouse=True)
 def isolate_test_environment(monkeypatch):
-    """테스트 실행 시 실제 인증 및 외부 Google Drive 연동이 호출되지 않도록 완벽히 격리한다."""
-    monkeypatch.delenv("WIKI_ACCESS_PIN", raising=False)
-    monkeypatch.delenv("GDRIVE_FOLDER_ID", raising=False)
-    monkeypatch.delenv("GDRIVE_CREDENTIALS_JSON", raising=False)
+    """테스트 실행 시 실제 인증 및 외부 Google Drive/Gemini 연동이 호출되지 않도록 완벽히 격리한다."""
+    for env_key in (
+        "WIKI_ACCESS_PIN",
+        "GDRIVE_FOLDER_ID",
+        "GDRIVE_CREDENTIALS_JSON",
+        "GDRIVE_LOCAL_MIRROR_DIR",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY_FALLBACK",
+        "GEMINI_API_KEYS",
+        "GEMINI_MODELS",
+        "GEMINI_EMBEDDING_MODEL",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
     monkeypatch.setenv("STORAGE_MODE", "local")
-    reset_settings_cache()
+    _reset_all_caches()
     yield
-    reset_settings_cache()
+    _reset_all_caches()

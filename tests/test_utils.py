@@ -152,17 +152,20 @@ def test_safe_remove_file_and_dir(tmp_path: Path):
 
 
 def test_run_kordoc_lint_prefers_local_cli():
-    """kordoc CLI가 시스템에 존재하는 경우 npx 대신 직접 kordoc 명령을 우선 실행하는지 검증한다."""
+    """kordoc CLI가 시스템에 존재하는 경우 npx 대신 직접 kordoc 명령을 shell=False 리스트 인자로 우선 실행하는지 검증한다."""
     mock_res = MagicMock()
     mock_res.returncode = 0
     mock_res.stdout = "OK"
 
-    with patch("shutil.which", return_value="C:\\tools\\kordoc.cmd"):
+    with patch("shutil.which", return_value="/usr/local/bin/kordoc"):
         with patch("subprocess.run", return_value=mock_res) as mock_run:
             passed, _ = run_kordoc_lint(Path("dummy.md"))
             assert passed is True
-            # 호출된 명령어에 'cmd /c kordoc lint'가 포함되어야 함
-            assert mock_run.call_args[0][0].startswith("cmd /c kordoc lint")
+            cmd_args = mock_run.call_args[0][0]
+            assert isinstance(cmd_args, list)
+            assert cmd_args[0] == "/usr/local/bin/kordoc"
+            assert cmd_args[1] == "lint"
+            assert mock_run.call_args[1].get("shell") is False
 
 
 def test_clean_markdown_typography_hierarchical_bullets():

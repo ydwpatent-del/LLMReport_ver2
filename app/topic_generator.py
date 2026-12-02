@@ -523,66 +523,27 @@ class TopicReportGenerator:
         return prompt
 
     def _call_gemini_api(self, prompt: str, log_subject: str) -> str:
-        """다중 API 키 로테이션 및 모델 Fallback을 적용하여 Gemini LLM 텍스트 생성을 수행한다."""
-        model_names = DEFAULT_GEMINI_MODELS
-        response_text = None
-        last_error = None
+        """다중 API 키 로테이션 및 동적 모델 Fallback을 적용하여 Gemini LLM 텍스트 생성을 수행한다."""
+        from app.gemini_client import generate_content_with_fallback
 
         keys_to_try = self.api_keys or ([self.api_key] if self.api_key else get_gemini_api_keys_list())
         if not keys_to_try:
             raise ValueError("등록된 Gemini API 키가 없습니다. .env 파일의 GEMINI_API_KEY를 확인해 주십시오.")
 
-        for key_idx, current_key in enumerate(keys_to_try, 1):
-            if self.client and hasattr(self.client, "models") and "Mock" in self.client.__class__.__name__:
-                client = self.client
-            else:
-                client = genai.Client(api_key=current_key)
-            key_masked = f"{current_key[:8]}...{current_key[-4:]}" if len(current_key) > 12 else "key"
-            key_failed = False
-
-            # 보조키(무료 티어) 사용 시 15 RPM 한도 초과 방지를 위한 호출 전 안전 대기
-            if key_idx > 1:
-                logger.info(f"보조키(무료 티어 #{key_idx}) 사용 중: 15 RPM 한도 보호를 위해 2.5초 대기 후 보고서 생성...")
-                time.sleep(2.5)
-
-            for model_name in model_names:
-                try:
-                    logger.info(f"Gemini 모델 '{model_name}' (키 #{key_idx}: {key_masked}) 호출 시도 중: {log_subject}")
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt
-                    )
-                    if response and response.text:
-                        response_text = response.text
-                        break
-                except Exception as e:
-                    last_error = e
-                    if is_gemini_key_permanently_exhausted(e):
-                        logger.warning(
-                            f"Gemini API 키 #{key_idx}({key_masked}) 크레딧 소진 또는 인증 오류 감지 ({e}). "
-                            f"다음 대체 키로 자동 전환을 시도합니다."
-                        )
-                        key_failed = True
-                        break
-                    elif is_gemini_rate_limited(e):
-                        logger.warning(f"Gemini 모델 '{model_name}' (키 #{key_idx}) 일시적 속도 제한(429) 감지 → 4초 쿨다운 후 1회 재시도...")
-                        time.sleep(4.0)
-                        try:
-                            retry_res = client.models.generate_content(
-                                model=model_name,
-                                contents=prompt
-                            )
-                            if retry_res and retry_res.text:
-                                response_text = retry_res.text
-                                logger.info(f"Gemini 모델 '{model_name}' 429 쿨다운 재시도 성공: {log_subject}")
-                                break
-                        except Exception as retry_e:
-                            logger.warning(f"Gemini 모델 '{model_name}' 429 재시도 실패 ({retry_e}), 다음 모델로 폴백합니다.")
-                    else:
-                        logger.warning(f"Gemini 모델 '{model_name}' (키 #{key_idx}) 호출 오류 ({e}), 다음 모델로 폴백합니다.")
-
-            if response_text:
-                break
+        # 테스트 등에서 외부 주입된 커스텀 클라이언트가 있으면 그대로 활용
+        is_custom_client = (
+            self.client is not None
+            and hasattr(self.client, "models")
+            and not isinstance(self.client, genai.Client)
+        )
+        response_text, last_error = generate_content_with_fallback(
+            contents=prompt,
+            api_keys=keys_to_try,
+            injected_client=self.client if is_custom_client else None,
+            log_subject=log_subject,
+            pacing_delay=2.5,
+            rate_limit_delay=4.0,
+        )
 
         if not response_text:
             err_str = str(last_error)
@@ -760,13 +721,9 @@ class TopicReportGenerator:
                 all_sources.append({"doc_id": d["doc_id"], "title": d["title"], "score": d.get("score", 0.0)})
 
         cleaned_markdown = self.deduplicate_citations(final_markdown)
-        clean_id = Path(report_id).stem
-        target_file = self.reports_dir / f"{clean_id}.md"
-        if not target_file.exists():
-            for f in self.reports_dir.glob("*.md"):
-                if f.stem == clean_id or clean_id in f.stem:
-                    target_file = f
-                    break
+        target_file = self._resolve_report_file(report_id)
+        if not target_file:
+            raise RuntimeError(f"업데이트 대상 보고서를 찾을 수 없습니다: {report_id}")
 
         target_file.write_text(cleaned_markdown, encoding="utf-8")
         logger.info(f"보고서 증분 업데이트 In-place 저장 완료: {target_file}")
@@ -961,32 +918,39 @@ class TopicReportGenerator:
 
         return reports
 
-    def get_report_detail(self, report_id: str) -> Optional[dict]:
-        """특정 생성 보고서의 내용 및 메타데이터를 반환한다."""
-        clean_id = Path(report_id).stem
-        target_file = self.reports_dir / f"{clean_id}.md"
-        if not target_file.exists():
-            # 대소문자나 부분 매칭 탐색
-            for f in self.reports_dir.glob("*.md"):
-                if f.stem == clean_id or clean_id in f.stem:
-                    target_file = f
-                    break
-
-        if not target_file.exists():
+    def _resolve_report_file(self, report_id: str) -> Optional[Path]:
+        """report_id에 정확히 일치하는 보고서 파일을 reports_dir 경계 내에서 안전하게 조회한다."""
+        raw = (report_id or "").strip()
+        if not raw or "/" in raw or "\\" in raw or ".." in raw or raw in (".", ".."):
+            return None
+        clean_id = Path(raw).stem
+        if not clean_id or clean_id in (".", ".."):
             return None
 
-        content = target_file.read_text(encoding="utf-8", errors="replace")
+        base_dir = self.reports_dir.resolve()
+        direct = (base_dir / f"{clean_id}.md").resolve()
+        if direct.is_relative_to(base_dir) and direct.exists() and direct.is_file():
+            return direct
 
-        # 저장된 마크다운 내 출처 링크 누락 및 들여쓰기 서식 자율 치유(Self-Healing)
-        healed_content = self.deduplicate_citations(content)
-        if healed_content and healed_content != content:
-            try:
-                target_file.write_text(healed_content, encoding="utf-8")
-                content = healed_content
-                logger.info(f"보고서 자율 치유(Self-Healing) 완료 및 동기화: {target_file.name}")
-            except Exception as e:
-                logger.warning(f"보고서 자율 치유 저장 실패 ({target_file.name}): {e}")
-                content = healed_content
+        if base_dir.exists():
+            lower_id = clean_id.lower()
+            for f in base_dir.glob("*.md"):
+                resolved_f = f.resolve()
+                if resolved_f.is_relative_to(base_dir) and f.stem.lower() == lower_id:
+                    return resolved_f
+
+        return None
+
+    def get_report_detail(self, report_id: str) -> Optional[dict]:
+        """특정 생성 보고서의 내용 및 메타데이터를 반환한다(GET 조회 중 디스크 mtime 무변경)."""
+        target_file = self._resolve_report_file(report_id)
+        if not target_file:
+            return None
+
+        raw_content = target_file.read_text(encoding="utf-8", errors="replace")
+        # 저장된 마크다운 내 출처 링크 누락 및 들여쓰기 서식을 메모리상에서만 치유(디스크 mtime 및 동시성 보호)
+        healed_content = self.deduplicate_citations(raw_content)
+        content = healed_content if healed_content else raw_content
 
         first_heading = re.search(r'^#\s+(.+)$', content, re.MULTILINE)
         title = first_heading.group(1).strip() if first_heading else target_file.stem
@@ -994,15 +958,16 @@ class TopicReportGenerator:
         topic_match = re.search(r'\*\*주제어\*\*:\s*(.+)$', content, re.MULTILINE)
         topic = topic_match.group(1).strip() if topic_match else target_file.stem
 
+        st = target_file.stat()
         return {
             "id": target_file.stem,
             "title": title,
             "topic": topic,
             "original_filename": target_file.name,
-            "file_size": target_file.stat().st_size,
-            "modified_time": target_file.stat().st_mtime,
+            "file_size": st.st_size,
+            "modified_time": st.st_mtime,
             "status": "completed",
-            "ingested_at": datetime.fromtimestamp(target_file.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "ingested_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "content": content,
             "is_synthesized": True
         }
@@ -1010,15 +975,8 @@ class TopicReportGenerator:
     def delete_report(self, report_id: str) -> bool:
         """특정 생성 보고서를 reports_dir에서 안전하게 삭제한다."""
         from app.utils import safe_remove_file
-        clean_id = Path(report_id).stem
-        target_file = self.reports_dir / f"{clean_id}.md"
-        if not target_file.exists():
-            for f in self.reports_dir.glob("*.md"):
-                if f.stem == clean_id or clean_id in f.stem:
-                    target_file = f
-                    break
-
-        if not target_file.exists():
+        target_file = self._resolve_report_file(report_id)
+        if not target_file:
             return False
 
         removed = safe_remove_file(target_file)
@@ -1227,13 +1185,9 @@ class TopicReportGenerator:
 
         # In-place 덮어쓰기 저장
         cleaned_markdown = self.deduplicate_citations(response_text)
-        clean_id = Path(report_id).stem
-        target_file = self.reports_dir / f"{clean_id}.md"
-        if not target_file.exists():
-            for f in self.reports_dir.glob("*.md"):
-                if f.stem == clean_id or clean_id in f.stem:
-                    target_file = f
-                    break
+        target_file = self._resolve_report_file(report_id)
+        if not target_file:
+            raise RuntimeError(f"보정 대상 보고서를 찾을 수 없습니다: {report_id}")
 
         target_file.write_text(cleaned_markdown, encoding="utf-8")
         logger.info(f"보고서 보정 In-place 덮어쓰기 완료: {target_file}")
@@ -1385,6 +1339,16 @@ class TopicReportGenerator:
         final_res = best_result or last_result
         if not final_res:
             raise RuntimeError(f"보고서 '{report_id}' 자율 반추 보정에 실패했습니다.")
+
+        # 후속 반복에서 품질이 하락한 경우 최고 점수(best_result) 본문을 디스크에 복원 저장
+        if best_result is not None and last_result is not None and best_result is not last_result:
+            best_file = Path(best_result["file_path"]) if best_result.get("file_path") else self._resolve_report_file(report_id)
+            if best_file:
+                best_file.write_text(best_result["markdown"], encoding="utf-8")
+                self._sync_report_to_remote(best_file)
+                best_result["file_size"] = best_file.stat().st_size
+                best_result["modified_time"] = best_file.stat().st_mtime
+                logger.info(f"  ♻️ [최고 점수 버전 디스크 복원] {best_file.name} ({best_score}점)")
 
         return final_res
 

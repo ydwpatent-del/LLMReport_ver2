@@ -13,3 +13,6 @@ tests/
 *.log
 desktop.ini
 env.yaml
+.env
+*.env
+gdrive_credentials*.json

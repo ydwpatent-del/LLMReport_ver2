@@ -54,13 +54,15 @@ class Settings(BaseModel):
         self.reports_dir.mkdir(parents=True, exist_ok=True)
 
 
-# 공통 Gemini Fallback 모델 체인
+# 정적 안전 폴백 Gemini 모델 체인 (동적 모델 탐색 실패/비활성 또는 테스트 시 사용)
 DEFAULT_GEMINI_MODELS: list[str] = [
     "gemini-3.8-flash",
-    "gemini-3.5-flash",
     "gemini-2.5-flash",
     "gemini-flash-latest",
 ]
+
+# 기본 임베딩 모델 (벡터 공간 호환성 보장을 위해 단일 모델 고정, GEMINI_EMBEDDING_MODEL로 오버라이드 가능)
+DEFAULT_EMBEDDING_MODEL: str = "gemini-embedding-001"
 
 _settings_instance: Optional[Settings] = None
 

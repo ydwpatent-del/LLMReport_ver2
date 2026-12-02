@@ -131,6 +131,17 @@ document.addEventListener('DOMContentLoaded', () => {
   let isRawView = false;
   let isInitialLoad = true;
 
+  // 0. HTML 이스케이프 유틸리티 (XSS 방어용)
+  function escapeHtml(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   // 1. 토스트 알림 함수
   function showToast(message, type = 'info') {
     if (!toastContainer) return;
@@ -147,7 +158,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (type === 'success') icon = 'fa-circle-check';
     if (type === 'error') icon = 'fa-circle-exclamation';
 
-    toast.innerHTML = `<i class="fa-solid ${icon}"></i> <span>${message}</span>`;
+    toast.innerHTML = `<i class="fa-solid ${icon}"></i> <span>${escapeHtml(message)}</span>`;
     toastContainer.appendChild(toast);
 
     requestAnimationFrame(() => {
@@ -170,31 +181,45 @@ document.addEventListener('DOMContentLoaded', () => {
     return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i];
   }
 
-  // 2-1. XSS 방어용 경량 HTML 정화기 (Sanitizer)
+  // 2-1. XSS 방어용 HTML 정화기 (DOMPurify 우선 + Fail-Closed 폴백)
   function sanitizeHtml(dirtyHtml) {
     if (!dirtyHtml || typeof dirtyHtml !== 'string') return '';
     try {
+      if (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function') {
+        return window.DOMPurify.sanitize(dirtyHtml, {
+          USE_PROFILES: { html: true },
+          FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style', 'base', 'link', 'meta', 'form', 'svg', 'math'],
+          FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'srcdoc', 'formaction']
+        });
+      }
+      // DOMPurify 미로드 시 DOMParser 기반 화이트리스트/위험요소 차단 폴백
       const parser = new DOMParser();
       const doc = parser.parseFromString(dirtyHtml, 'text/html');
-      const dangerousTags = ['script', 'iframe', 'object', 'embed', 'style', 'base', 'link', 'meta'];
+      const dangerousTags = [
+        'script', 'iframe', 'object', 'embed', 'style', 'base', 'link', 'meta',
+        'svg', 'math', 'form', 'input', 'button', 'textarea', 'select', 'template', 'noscript'
+      ];
       dangerousTags.forEach(tag => {
         doc.querySelectorAll(tag).forEach(el => el.remove());
       });
       doc.querySelectorAll('*').forEach(el => {
         Array.from(el.attributes).forEach(attr => {
           const name = attr.name.toLowerCase();
-          const val = attr.value.toLowerCase().replace(/\s+/g, '');
-          if (name.startsWith('on')) {
+          const val = attr.value.toLowerCase().replace(/[\s\u0000-\u001f]+/g, '');
+          if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction' || name === 'xlink:href') {
             el.removeAttribute(attr.name);
-          } else if ((name === 'href' || name === 'src') && (val.startsWith('javascript:') || val.startsWith('vbscript:'))) {
+          } else if (
+            (name === 'href' || name === 'src') &&
+            (val.startsWith('javascript:') || val.startsWith('vbscript:') || val.startsWith('data:text/html'))
+          ) {
             el.removeAttribute(attr.name);
           }
         });
       });
       return doc.body.innerHTML;
     } catch (e) {
-      console.warn('HTML 정화 중 오류:', e);
-      return dirtyHtml;
+      console.warn('HTML 정화 중 오류 (Fail-Closed 적용):', e);
+      return escapeHtml(dirtyHtml);
     }
   }
 
@@ -306,21 +331,21 @@ document.addEventListener('DOMContentLoaded', () => {
           isSelected 
             ? 'bg-slate-700/90 border-brand-500 shadow-md shadow-brand-500/10' 
             : 'bg-slate-800/60 border-slate-700/60 hover:bg-slate-700/50 hover:border-slate-600'
-        }" data-id="${doc.id}">
+        }" data-id="${escapeHtml(doc.id)}">
           <div class="flex items-start justify-between gap-2 mb-1">
             ${badgeType}
             <div class="flex items-center gap-1.5">
               ${statusBadge}
-              <button class="delete-doc-btn opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-rose-400 hover:bg-rose-500/20 rounded transition" title="문서 및 에셋 전체 삭제" data-id="${doc.id}" data-title="${doc.title || doc.original_filename}">
+              <button class="delete-doc-btn opacity-0 group-hover:opacity-100 p-1 text-slate-400 hover:text-rose-400 hover:bg-rose-500/20 rounded transition" title="문서 및 에셋 전체 삭제" data-id="${escapeHtml(doc.id)}" data-title="${escapeHtml(doc.title || doc.original_filename)}">
                 <i class="fa-regular fa-trash-can text-[11px]"></i>
               </button>
             </div>
           </div>
-          <h4 class="text-xs font-semibold text-white truncate mb-1 pr-4" title="${doc.title}">
-            ${doc.title || doc.original_filename}
+          <h4 class="text-xs font-semibold text-white truncate mb-1 pr-4" title="${escapeHtml(doc.title)}">
+            ${escapeHtml(doc.title || doc.original_filename)}
           </h4>
           <div class="flex items-center justify-between text-[10px] text-slate-400">
-            <span class="truncate max-w-[120px] font-mono">${doc.original_filename}</span>
+            <span class="truncate max-w-[120px] font-mono">${escapeHtml(doc.original_filename)}</span>
             <span>${formatBytes(doc.file_size)}</span>
           </div>
         </div>
@@ -700,7 +725,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (altText && altText !== 'image' && !hasDuplicateTitleBefore && !hasCaptionAfter) {
               const caption = document.createElement('figcaption');
               caption.className = 'text-xs text-slate-400 mt-2.5 font-sans italic text-center';
-              caption.innerHTML = `<i class="fa-regular fa-image text-brand-400 mr-1"></i> ${altText}`;
+              caption.innerHTML = `<i class="fa-regular fa-image text-brand-400 mr-1"></i> ${escapeHtml(altText)}`;
               figure.appendChild(caption);
             }
 
@@ -755,7 +780,7 @@ document.addEventListener('DOMContentLoaded', () => {
             link.className = 'source-badge';
             link.title = '클릭 시 지식 DB 원본 문서로 이동하여 완본 열람';
             let cleanText = text.replace(/^[<\[\s]*출처\s*:\s*/, '').replace(/[>\]\s]*$/, '');
-            link.innerHTML = `<i class="fa-solid fa-bookmark text-amber-400 mr-1"></i><span>&lt;출처 : <span class="font-semibold text-indigo-100 underline decoration-indigo-400/50">${cleanText || '원본 문서'}</span>&gt;</span>`;
+            link.innerHTML = `<i class="fa-solid fa-bookmark text-amber-400 mr-1"></i><span>&lt;출처 : <span class="font-semibold text-indigo-100 underline decoration-indigo-400/50">${escapeHtml(cleanText || '원본 문서')}</span>&gt;</span>`;
 
             if (href.includes('/documents/')) {
               link.addEventListener('click', async (e) => {
@@ -781,7 +806,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (err) {
       console.error('마크다운 렌더링 에러:', err);
       if (renderedContent) {
-        renderedContent.innerHTML = `<pre class="whitespace-pre-wrap text-xs text-slate-300 font-mono">${content}</pre>`;
+        renderedContent.innerHTML = `<pre class="whitespace-pre-wrap text-xs text-slate-300 font-mono">${escapeHtml(content)}</pre>`;
       }
     }
 
@@ -951,7 +976,7 @@ document.addEventListener('DOMContentLoaded', () => {
           </div>
           <p>kordoc-wiki-ingest 5대 원칙(무삭제, 불릿 계층, 수식, 표, 인라인 이미지)에 완벽히 부합하며 누락된 단락이나 서식 결함이 없습니다.</p>
           <div class="text-[11px] text-emerald-400/80 pt-1 border-t border-emerald-500/20">
-            검사 페이지: ${report.inspected_pages || 'N/A'}p | 발견된 결함: 0건
+            검사 페이지: ${escapeHtml(report.inspected_pages || 'N/A')}p | 발견된 결함: 0건
           </div>
         </div>
       `;
@@ -982,7 +1007,7 @@ document.addEventListener('DOMContentLoaded', () => {
           html += `
             <div class="p-2 rounded-lg bg-slate-900/80 border border-slate-700/80 text-rose-300 flex items-start gap-2">
               <i class="fa-solid fa-flag text-rose-400 mt-0.5 shrink-0 text-[10px]"></i>
-              <span class="break-words">${rf}</span>
+              <span class="break-words">${escapeHtml(rf)}</span>
             </div>
           `;
         });
@@ -993,7 +1018,7 @@ document.addEventListener('DOMContentLoaded', () => {
           html += `
             <div class="p-2 rounded-lg bg-slate-900/80 border border-slate-700/80 text-amber-200/90 flex items-start gap-2">
               <i class="fa-solid fa-file-circle-xmark text-amber-400 mt-0.5 shrink-0 text-[10px]"></i>
-              <span class="break-words">원문 단락 누락: ${sec}</span>
+              <span class="break-words">원문 단락 누락: ${escapeHtml(sec)}</span>
             </div>
           `;
         });
@@ -1007,7 +1032,7 @@ document.addEventListener('DOMContentLoaded', () => {
           html += `
             <div class="p-2 rounded-lg bg-slate-900/80 border border-slate-700/80 text-cyan-200/90 flex items-start gap-2">
               <i class="fa-solid fa-table text-cyan-400 mt-0.5 shrink-0 text-[10px]"></i>
-              <span class="break-words">원문 표 누락: ${tbl}</span>
+              <span class="break-words">원문 표 누락: ${escapeHtml(tbl)}</span>
             </div>
           `;
         });
@@ -1173,8 +1198,8 @@ document.addEventListener('DOMContentLoaded', () => {
       if (list.length === 0) return;
 
       topicSuggestionsBar.innerHTML = list.map(kw => `
-        <button class="suggestion-tag px-2 py-0.5 rounded-md bg-slate-700/70 hover:bg-brand-600/80 hover:text-white text-slate-300 text-[11px] border border-slate-600/60 transition cursor-pointer" data-keyword="${kw}">
-          #${kw}
+        <button class="suggestion-tag px-2 py-0.5 rounded-md bg-slate-700/70 hover:bg-brand-600/80 hover:text-white text-slate-300 text-[11px] border border-slate-600/60 transition cursor-pointer" data-keyword="${escapeHtml(kw)}">
+          #${escapeHtml(kw)}
         </button>
       `).join('');
 
@@ -1219,12 +1244,12 @@ document.addEventListener('DOMContentLoaded', () => {
             isSelected 
               ? 'bg-purple-900/40 border-purple-500 text-white' 
               : 'bg-slate-800/60 border-slate-700/60 hover:bg-slate-700/50 hover:border-slate-600 text-slate-300'
-          }" data-id="${rep.id}">
+          }" data-id="${escapeHtml(rep.id)}">
             <div class="flex items-center justify-between text-[10px] text-purple-300 font-semibold mb-1">
-              <span class="truncate"><i class="fa-solid fa-robot mr-1"></i>${rep.topic || '주제'}</span>
-              <span class="text-slate-400 font-normal">${rep.ingested_at ? rep.ingested_at.split(' ')[0] : ''}</span>
+              <span class="truncate"><i class="fa-solid fa-robot mr-1"></i>${escapeHtml(rep.topic || '주제')}</span>
+              <span class="text-slate-400 font-normal">${escapeHtml(rep.ingested_at ? rep.ingested_at.split(' ')[0] : '')}</span>
             </div>
-            <h5 class="text-xs font-medium truncate text-slate-100" title="${rep.title}">${rep.title}</h5>
+            <h5 class="text-xs font-medium truncate text-slate-100" title="${escapeHtml(rep.title)}">${escapeHtml(rep.title)}</h5>
             <div class="flex items-center justify-between text-[10px] text-slate-500 mt-1">
               <span>${formatBytes(rep.file_size)}</span>
               <span class="hover:text-purple-300"><i class="fa-solid fa-chevron-right text-[9px]"></i></span>
@@ -1361,7 +1386,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         let cleanText = text.replace(/^[<\[\s]*출처\s*:\s*/, '').replace(/[>\]\s]*$/, '');
         if (!cleanText) cleanText = '원본 문서';
-        link.innerHTML = `<i class="fa-solid fa-bookmark text-amber-400 mr-1"></i><span>&lt;출처 : <span class="font-semibold text-indigo-100 underline decoration-indigo-400/50">${cleanText}</span>&gt;</span>`;
+        link.innerHTML = `<i class="fa-solid fa-bookmark text-amber-400 mr-1"></i><span>&lt;출처 : <span class="font-semibold text-indigo-100 underline decoration-indigo-400/50">${escapeHtml(cleanText)}</span>&gt;</span>`;
 
         link.addEventListener('click', async (e) => {
           e.preventDefault();
@@ -1532,12 +1557,13 @@ document.addEventListener('DOMContentLoaded', () => {
   // 20. 생성된 마크다운 복사 및 다운로드
   if (copyGenMdBtn) {
     copyGenMdBtn.addEventListener('click', async () => {
-      if (!currentTopicReport || !currentTopicReport.markdown) {
+      const mdText = currentTopicReport && (currentTopicReport.markdown || currentTopicReport.content);
+      if (!mdText) {
         showToast('복사할 보고서 내용이 없습니다.', 'error');
         return;
       }
       try {
-        await navigator.clipboard.writeText(currentTopicReport.markdown);
+        await navigator.clipboard.writeText(mdText);
         showToast('보고서 마크다운이 클립보드에 복사되었습니다!', 'success');
       } catch (err) {
         showToast('클립보드 복사 실패', 'error');
@@ -1547,15 +1573,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (downloadGenMdBtn) {
     downloadGenMdBtn.addEventListener('click', () => {
-      if (!currentTopicReport || !currentTopicReport.markdown) {
+      const mdText = currentTopicReport && (currentTopicReport.markdown || currentTopicReport.content);
+      if (!mdText) {
         showToast('다운로드할 보고서가 없습니다.', 'error');
         return;
       }
-      const blob = new Blob([currentTopicReport.markdown], { type: 'text/markdown;charset=utf-8' });
+      const blob = new Blob([mdText], { type: 'text/markdown;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = currentTopicReport.file_name || `${currentTopicReport.topic || 'report'}.md`;
+      a.download = currentTopicReport.file_name || currentTopicReport.original_filename || `${currentTopicReport.topic || 'report'}.md`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -1707,7 +1734,7 @@ document.addEventListener('DOMContentLoaded', () => {
         reviewDefectsList.innerHTML = defects.map(defect => `
           <div class="p-2.5 rounded-lg bg-rose-950/40 border border-rose-500/30 text-rose-200 text-xs flex items-start gap-2">
             <i class="fa-solid fa-triangle-exclamation text-rose-400 mt-0.5 shrink-0"></i>
-            <div class="flex-1">${defect}</div>
+            <div class="flex-1">${escapeHtml(defect)}</div>
           </div>
         `).join('');
       } else {
@@ -1728,7 +1755,7 @@ document.addEventListener('DOMContentLoaded', () => {
         reviewSuggestionsList.innerHTML = suggestions.map(sugg => `
           <div class="p-2.5 rounded-lg bg-amber-950/30 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-2">
             <i class="fa-solid fa-lightbulb text-amber-400 mt-0.5 shrink-0"></i>
-            <div class="flex-1">${sugg}</div>
+            <div class="flex-1">${escapeHtml(sugg)}</div>
           </div>
         `).join('');
       } else {
@@ -1861,13 +1888,21 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         const updatedReport = await res.json();
+        const updatedBody = updatedReport.content || updatedReport.markdown || '';
+        updatedReport.content = updatedBody;
+        updatedReport.markdown = updatedBody;
         currentTopicReport = updatedReport;
         currentActiveTopicReportId = updatedReport.id || targetReportId;
 
-        // 뷰어 본문 및 헤더 즉시 리프레시
+        // 뷰어 본문 및 헤더 즉시 리프레시 (Tab 2 및 Tab 1 동기화)
         if (reportTitleHeading) reportTitleHeading.textContent = updatedReport.title;
         if (reportDateBadge) reportDateBadge.textContent = updatedReport.ingested_at || updatedReport.created_at || '';
-        renderTopicMarkdown(updatedReport.content || updatedReport.markdown || '');
+        renderTopicMarkdown(updatedBody);
+        if (currentDoc && currentDoc.id === currentActiveTopicReportId) {
+          currentDoc = { ...currentDoc, title: updatedReport.title, content: updatedBody };
+          if (docTitleHeading) docTitleHeading.textContent = updatedReport.title;
+          renderMarkdownContent(updatedBody);
+        }
 
         // 검수 모달 닫기
         closeReviewModal();

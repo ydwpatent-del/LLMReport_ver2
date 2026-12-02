@@ -269,10 +269,12 @@ class KordocWikiAgent:
                 max_output_tokens=65536,  # Thinking 토큰 소모로 인한 본문 조기 절단 방지
             )
 
-            # 다중 API 키 순회 및 모델 폴백 적용
+            # 다중 API 키 순회 및 동적 모델 폴백 적용
+            from app.gemini_client import resolve_gemini_models
             for key_idx, current_key in enumerate(keys_to_try, 1):
                 key_masked = f"{current_key[:8]}...{current_key[-4:]}" if len(current_key) > 12 else f"key#{key_idx}"
                 client = genai.Client(api_key=current_key)
+                active_models = resolve_gemini_models(current_key, client=client)
                 key_failed = False
                 processed_parts = []
                 has_successful_chunk = False
@@ -339,9 +341,16 @@ class KordocWikiAgent:
 
                     message_content = [types.Part.from_text(text=text_prompt)] + chunk_image_parts
 
+                    def _is_truncated_output(candidate_text: str) -> bool:
+                        has_unclosed_link = bool(re.search(r'(?:\[[^\]]*|\]\([^\)]*)$', candidate_text))
+                        has_meta_or_toc = ("**원본 파일명**" in candidate_text or "## 목차" in candidate_text)
+                        return has_unclosed_link or (
+                            has_meta_or_toc and len(chunk.strip()) >= 500 and len(candidate_text) < max(600, int(len(chunk.strip()) * 0.35))
+                        )
+
                     # 모델 Fallback 시도
                     chunk_success = False
-                    for model_name in model_names:
+                    for model_name in active_models:
                         try:
                             response = client.models.generate_content(
                                 model=model_name,
@@ -349,12 +358,7 @@ class KordocWikiAgent:
                                 config=gen_config,
                             )
                             out_text = response.text.strip() if (response and response.text) else ""
-                            # 조기 절단(Truncation) 감지
-                            has_unclosed_link = bool(re.search(r'(?:\[[^\]]*|\]\([^\)]*)$', out_text))
-                            has_meta_or_toc = ("**원본 파일명**" in out_text or "## 목차" in out_text)
-                            is_truncated = has_unclosed_link or (
-                                has_meta_or_toc and len(chunk.strip()) >= 500 and len(out_text) < max(600, int(len(chunk.strip()) * 0.35))
-                            )
+                            is_truncated = _is_truncated_output(out_text)
 
                             # 단일 청크 문서에서 목차 작성 도중 조기 절단된 경우: LLM 실패로 판정하여 룰베이스 완본으로 폴백 유도
                             if is_truncated and len(chunks) == 1:
@@ -400,7 +404,7 @@ class KordocWikiAgent:
                                         config=gen_config,
                                     )
                                     out_text = response.text.strip() if (response and response.text) else ""
-                                    if out_text and len(out_text) <= 30000:
+                                    if out_text and len(out_text) <= 30000 and not _is_truncated_output(out_text):
                                         processed_parts.append(out_text)
                                         has_successful_chunk = True
                                         chunk_success = True
@@ -571,8 +575,14 @@ class KordocWikiAgent:
             filename = Path(clean).name
             matched = None
             for s_dir in search_dirs:
-                direct = (s_dir / clean).resolve()
-                if direct.exists() and direct.is_file():
+                base_dir = s_dir.resolve()
+                direct = (base_dir / clean).resolve()
+                if (
+                    direct.is_relative_to(base_dir)
+                    and direct.exists()
+                    and direct.is_file()
+                    and direct.suffix.lower() in IMAGE_EXTENSIONS
+                ):
                     matched = direct
                     break
 
@@ -771,7 +781,10 @@ class KordocWikiAgent:
         if not doc_asset_dir.exists():
             return final_md
 
-        actual_files = sorted([f.name for f in doc_asset_dir.glob("*.png") if f.is_file()])
+        actual_files = sorted([
+            f.name for f in doc_asset_dir.iterdir()
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS
+        ])
         actual_set = set(actual_files)
 
         def replace_link(match):
@@ -933,6 +946,10 @@ class KordocWikiAgent:
             )
         else:
             # Phase 1: PDF 규모 사전 진단 (100페이지 이상 대형 문서는 분할 파싱)
+            from app.utils import build_kordoc_command
+            if page_range and not re.fullmatch(r'[\d,\-\s]+', page_range.strip()):
+                raise ValueError(f"유효하지 않은 page_range 형식입니다: {page_range}")
+
             total_pages = get_pdf_page_count(source_path) if ext == ".pdf" else 1
             if total_pages >= 100 and not page_range:
                 logger.info(f"[Phase 1 대형 문서 진단] 총 {total_pages}페이지 감지 → 50페이지 단위 Map-Reduce 분할 파싱 가동")
@@ -947,12 +964,26 @@ class KordocWikiAgent:
                         heartbeat_cb()
                     with tempfile.TemporaryDirectory() as part_temp_dir:
                         part_out_md = Path(part_temp_dir) / f"part_{p_idx+1}.md"
-                        cmd = f'cmd /c {kordoc_cmd} "{source_path.resolve()}" -p {p_range} -o "{part_out_md.resolve()}"'
+                        cli_args = [str(source_path.resolve()), "-p", p_range, "-o", str(part_out_md.resolve())]
                         if enable_ocr:
-                            cmd += " --ocr --formula-ocr"
+                            cli_args.extend(["--ocr", "--formula-ocr"])
+                        cmd_args = build_kordoc_command(cli_args)
 
-                        logger.info(f"[kordoc 분할 파싱 {p_idx+1}/{len(chunk_ranges)}] {cmd}")
-                        subprocess.run(cmd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                        logger.info(f"[kordoc 분할 파싱 {p_idx+1}/{len(chunk_ranges)}] {' '.join(cmd_args)}")
+                        part_res = subprocess.run(
+                            cmd_args,
+                            shell=False,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=180,
+                        )
+                        if part_res.returncode != 0:
+                            logger.warning(
+                                f"kordoc 분할 파싱 파트 {p_idx+1} 경고 (코드 {part_res.returncode}): "
+                                f"{(part_res.stderr or part_res.stdout or '').strip()[:200]}"
+                            )
 
                         if part_out_md.exists():
                             part_text = part_out_md.read_text(encoding="utf-8", errors="replace")
@@ -975,6 +1006,9 @@ class KordocWikiAgent:
                             extracted_images_info.extend(part_imgs_info)
                             merged_md_parts.append(part_adjusted)
 
+                if not merged_md_parts:
+                    raise RuntimeError(f"kordoc 대형 PDF 분할 파싱이 모든 파트({len(chunk_ranges)}개)에서 실패했습니다.")
+
                 raw_md = "\n\n".join(merged_md_parts)
                 if ext == ".pdf":
                     if callable(heartbeat_cb):
@@ -986,23 +1020,23 @@ class KordocWikiAgent:
                 # 일반 파싱 (< 100페이지)
                 with tempfile.TemporaryDirectory() as temp_dir:
                     temp_out_md = Path(temp_dir) / "output_raw.md"
-                    flags = []
+                    cli_args = [str(source_path.resolve()), "-o", str(temp_out_md.resolve())]
                     if enable_ocr:
-                        flags.append("--ocr --formula-ocr")
+                        cli_args.extend(["--ocr", "--formula-ocr"])
                     if page_range:
-                        flags.append(f"-p {page_range}")
+                        cli_args.extend(["-p", page_range.strip()])
 
-                    flag_str = " " + " ".join(flags) if flags else ""
-                    cmd = f'cmd /c {kordoc_cmd} "{source_path.resolve()}" -o "{temp_out_md.resolve()}"{flag_str}'
+                    cmd_args = build_kordoc_command(cli_args)
 
-                    logger.info(f"[kordoc-wiki-ingest 1단계] kordoc CLI 고속 파싱: {cmd}")
+                    logger.info(f"[kordoc-wiki-ingest 1단계] kordoc CLI 고속 파싱: {' '.join(cmd_args)}")
                     result = subprocess.run(
-                        cmd,
-                        shell=True,
+                        cmd_args,
+                        shell=False,
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
-                        errors="replace"
+                        errors="replace",
+                        timeout=180,
                     )
 
                     if not temp_out_md.exists():
@@ -1059,9 +1093,12 @@ class KordocWikiAgent:
         # 4. Phase 6: Red Flag 자가 검증 및 kordoc lint
         red_flags = validate_red_flags(final_md)
 
-        # 에셋 디렉터리 내 유효 이미지와 마크다운 본문 태그 100% 일치 검증
+        # 에셋 디렉터리 내 모든 유효 이미지 확장자와 마크다운 본문 태그 100% 일치 검증
         final_tags = set(re.findall(rf'/api/assets/{re.escape(doc_id)}/([^\)\s]+)', final_md))
-        disk_images = {f.name for f in doc_asset_dir.glob("*.png") if f.is_file()}
+        disk_images = {
+            f.name for f in doc_asset_dir.iterdir()
+            if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS
+        } if doc_asset_dir.exists() else set()
         missing_on_md = disk_images - final_tags
         if missing_on_md:
             red_flags.append(f"에셋 유효 이미지 마크다운 누락 ({len(missing_on_md)}개: {', '.join(sorted(missing_on_md))})")

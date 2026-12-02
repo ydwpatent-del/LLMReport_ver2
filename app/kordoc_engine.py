@@ -74,8 +74,14 @@ class KordocEngine:
             matched_src: Optional[Path] = None
 
             for search_dir in search_dirs:
-                direct_path = (search_dir / clean_ref).resolve()
-                if direct_path.exists() and direct_path.is_file():
+                base_dir = search_dir.resolve()
+                direct_path = (base_dir / clean_ref).resolve()
+                if (
+                    direct_path.is_relative_to(base_dir)
+                    and direct_path.exists()
+                    and direct_path.is_file()
+                    and direct_path.suffix.lower() in IMAGE_EXTENSIONS
+                ):
                     matched_src = direct_path
                     break
 

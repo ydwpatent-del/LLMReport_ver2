@@ -445,38 +445,99 @@ body{ margin:0; font-family:-apple-system,'Pretendard','Segoe UI',system-ui,sans
 </body>
 </html>"""
 
+    _ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".bmp"}
+
+    @staticmethod
+    def _sanitize_exported_html(html_fragment: str) -> str:
+        """내보내기 HTML 조각에서 스크립트·위험 태그·이벤트 핸들러·위험 URI를 제거한다."""
+        if not html_fragment:
+            return ""
+        # 위험 태그 블록(<script>, <iframe>, <object>, <embed>, <form>) 제거
+        cleaned = re.sub(
+            r'<\s*(script|iframe|object|embed|form)\b[^>]*>.*?</\s*\1\s*>',
+            '',
+            html_fragment,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        cleaned = re.sub(
+            r'<\s*(script|iframe|object|embed|form|base|meta|link)\b[^>]*?/?>',
+            '',
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        # 인라인 이벤트 핸들러(on*=...) 속성 제거
+        cleaned = re.sub(
+            r'\s+on[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)',
+            '',
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        # javascript:, vbscript:, data:text/html URI 차단
+        cleaned = re.sub(
+            r'(href|src|xlink:href)\s*=\s*(["\'])\s*(?:javascript|vbscript|data\s*:\s*text/html)\s*:[^"\']*\2',
+            r'\1=\2#\2',
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        return cleaned
+
+    def _is_safe_asset_path(self, candidate: Path) -> bool:
+        """대상 경로가 assets_dir 내부의 허용된 이미지 파일인지 검증한다."""
+        try:
+            resolved = candidate.resolve()
+            base_dir = self.assets_dir.resolve()
+            return (
+                resolved.is_relative_to(base_dir)
+                and resolved.exists()
+                and resolved.is_file()
+                and resolved.suffix.lower() in self._ALLOWED_IMAGE_EXTS
+            )
+        except Exception:
+            return False
+
     def find_local_image_file(self, doc_id: str, filename: str) -> Optional[Path]:
-        """WikiDB/assets 내에서 doc_id와 파일명을 기준으로 실제 이미지 파일 경로를 조회한다."""
-        clean_doc_id = urllib.parse.unquote(doc_id)
-        clean_filename = urllib.parse.unquote(filename)
+        """WikiDB/assets 내에서 doc_id와 파일명을 기준으로 실제 이미지 파일 경로를 안전하게 조회한다."""
+        clean_doc_id = urllib.parse.unquote(doc_id).strip()
+        clean_filename = urllib.parse.unquote(filename).strip()
         safe_filename = Path(clean_filename).name
 
+        # 경로 순회 문자 포함 doc_id 및 허용되지 않은 확장자 즉시 차단
+        if (
+            not clean_doc_id
+            or clean_doc_id in (".", "..")
+            or "/" in clean_doc_id
+            or "\\" in clean_doc_id
+            or ".." in clean_doc_id
+            or Path(safe_filename).suffix.lower() not in self._ALLOWED_IMAGE_EXTS
+        ):
+            return None
+
         target_dir = self.assets_dir / clean_doc_id
-        if not target_dir.exists():
+        if not target_dir.exists() and "/" not in doc_id and "\\" not in doc_id and ".." not in doc_id:
             target_dir = self.assets_dir / doc_id
 
-        # 디렉토리 부분 매칭 탐색
+        # 디렉토리 일치 탐색
         if not target_dir.exists() and self.assets_dir.exists():
             for d in self.assets_dir.iterdir():
-                if d.is_dir() and (d.name == clean_doc_id or d.name == doc_id or clean_doc_id in d.name):
+                if d.is_dir() and (d.name == clean_doc_id or d.name == doc_id):
                     target_dir = d
                     break
 
         file_path = target_dir / safe_filename
-        if file_path.exists() and file_path.is_file():
-            return file_path
+        if self._is_safe_asset_path(file_path):
+            return file_path.resolve()
 
         # 파일명 대소문자 무시 탐색
         if target_dir.exists() and target_dir.is_dir():
             for f in target_dir.iterdir():
-                if f.is_file() and (f.name.lower() == safe_filename.lower() or f.name.lower() == clean_filename.lower()):
-                    return f
+                if (f.name.lower() == safe_filename.lower() or f.name.lower() == clean_filename.lower()) and self._is_safe_asset_path(f):
+                    return f.resolve()
 
         # 전체 assets 폴더 내에서 파일명으로 역탐색
         if self.assets_dir.exists():
             for f in self.assets_dir.glob(f"*/{safe_filename}"):
-                if f.is_file():
-                    return f
+                if self._is_safe_asset_path(f):
+                    return f.resolve()
 
         # 로컬에 없을 경우 Google Drive / 미러 스토리지에서 온디맨드 페치 폴백
         try:
@@ -489,8 +550,8 @@ body{ margin:0; font-family:-apple-system,'Pretendard','Segoe UI',system-ui,sans
                     filename=safe_filename,
                     assets_dir=self.assets_dir,
                 )
-                if fetched and fetched.exists() and fetched.is_file():
-                    return fetched
+                if fetched and self._is_safe_asset_path(fetched):
+                    return fetched.resolve()
         except Exception as e:
             logger.debug(f"원격 스토리지 이미지 조회 폴백 스킵 ({clean_doc_id}/{safe_filename}): {e}")
 
@@ -525,7 +586,7 @@ body{ margin:0; font-family:-apple-system,'Pretendard','Segoe UI',system-ui,sans
         return re.sub(pattern, replace_img_src, html_content)
 
     def markdown_to_html_body(self, report_markdown: str, embed_images: bool = True) -> str:
-        """마크다운 본문을 HTML 조각으로 변환하고 필요시 이미지를 임베딩한다."""
+        """마크다운 본문을 안전한 HTML 조각으로 변환하고 필요시 이미지를 임베딩한다."""
         # 들여쓰기 왜곡 및 누락된 출처 링크 사전 보정
         from app.utils import clean_markdown_typography, resolve_citation_links
         target_docs_dir = self.assets_dir.parent / "docs" if self.assets_dir else None
@@ -543,6 +604,9 @@ body{ margin:0; font-family:-apple-system,'Pretendard','Segoe UI',system-ui,sans
             ],
             output_format="html5",
         )
+
+        # Stored XSS 방어용 서버 측 HTML 정화 적용
+        html_body = self._sanitize_exported_html(html_body)
 
         if embed_images:
             html_body = self.embed_images_as_base64(html_body)
@@ -567,10 +631,19 @@ body{ margin:0; font-family:-apple-system,'Pretendard','Segoe UI',system-ui,sans
         Returns:
             완전한 독립 실행형 HTML 문서 문자열.
         """
+        import html as html_lib
+
         template = self._load_skeleton_template()
 
-        # 1. 문서 제목 교체
-        template = re.sub(r"<title>.*?</title>", f"<title>{title}</title>", template, count=1)
+        # 1. 문서 제목 안전 이스케이프 및 교체 (역참조 오류 및 XSS 차단)
+        safe_title = html_lib.escape(title, quote=True)
+        template = re.sub(
+            r"<title>.*?</title>",
+            lambda _: f"<title>{safe_title}</title>",
+            template,
+            count=1,
+            flags=re.DOTALL,
+        )
 
         # 2. 첫 번째 <style>...</style> 태그를 전문 보고서 스타일로 교체
         style_match = re.search(r"<style\b[^>]*>(.*?)</style>", template, flags=re.DOTALL)
@@ -623,15 +696,18 @@ window.addEventListener('load', function() {
         Returns:
             생성된 PDF 바이너리 bytes.
         """
+        import html as html_lib
+
         # 1. 도표 이미지가 Base64로 인라인화된 순수 본문 HTML 생성
         html_body = self.markdown_to_html_body(report_markdown, embed_images=True)
+        safe_title = html_lib.escape(title, quote=True)
 
         # 2. PDF 인쇄 전용 클린 HTML 구조 조립 (에디터 크롬 및 비호환 CSS 구문 배제)
         clean_html = f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<title>{title}</title>
+<title>{safe_title}</title>
 <style>
 {PDF_EXPORT_STYLE}
 </style>

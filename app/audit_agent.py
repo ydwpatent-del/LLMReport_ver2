@@ -213,6 +213,7 @@ class AuditAgent:
         # 2. 원문이 PDF인 경우 페이지별 정밀 대조
         inspected_pages = 0
         if source_path.exists() and source_path.suffix.lower() == ".pdf":
+            doc = None
             try:
                 doc = pymupdf.open(str(source_path))
                 inspected_pages = len(doc)
@@ -307,9 +308,11 @@ class AuditAgent:
                         issues.append(issue)
                         missing_formulas.append(f"p.{p_no + 1} 수식")
 
-                doc.close()
             except Exception as e:
                 logger.warning(f"PDF 대조 검수 중 오류: {e}")
+            finally:
+                if doc is not None:
+                    doc.close()
 
         # 3. 에셋 이미지 누락 및 Dual-Mode 수치 표 검사
         if assets_dir and assets_dir.exists():
@@ -366,9 +369,11 @@ class AuditAgent:
         # 2. AI 멀티모달 외과적 보정 실행
         keys_to_try = self.api_keys or ([self.api_key] if self.api_key else get_gemini_api_keys_list())
         if keys_to_try and source_path.exists() and source_path.suffix.lower() == ".pdf":
+            doc = None
             try:
-                from google import genai
                 from google.genai import types
+                from app.config import DEFAULT_GEMINI_MODELS
+                from app.gemini_client import generate_content_with_fallback
 
                 doc = pymupdf.open(str(source_path))
 
@@ -392,42 +397,26 @@ class AuditAgent:
                                 f"**누락된 본문/표/수식 마크다운 조각만을 완전하게 작성**하여 출력하십시오. (인사말/사족 절대 금지)"
                             )
 
-                            resp = None
-                            candidate_models = [self.model_name]
-                            for m_alt in ["gemini-3.5-flash", "gemini-flash-latest"]:
-                                if m_alt not in candidate_models:
-                                    candidate_models.append(m_alt)
+                            candidate_models = None
+                            if self.model_name and self.model_name != DEFAULT_GEMINI_MODELS[0]:
+                                candidate_models = [self.model_name] + [m for m in DEFAULT_GEMINI_MODELS if m != self.model_name]
 
-                            for current_key in keys_to_try:
-                                key_failed = False
-                                for model_to_use in candidate_models:
-                                    try:
-                                        client = genai.Client(api_key=current_key)
-                                        resp = client.models.generate_content(
-                                            model=model_to_use,
-                                            contents=[
-                                                types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                                                prompt,
-                                            ],
-                                            config=types.GenerateContentConfig(temperature=0.1),
-                                        )
-                                        if resp and resp.text:
-                                            break
-                                    except Exception as gen_e:
-                                        if is_gemini_key_permanently_exhausted(gen_e):
-                                            logger.warning(f"AuditAgent 키 크레딧 소진/인증 오류 감지 ({gen_e}). 대체 키로 전환합니다.")
-                                            key_failed = True
-                                            break
-                                        logger.warning(f"AuditAgent 모델 '{model_to_use}' 호출 실패 ({gen_e}), 다음 모델로 폴백합니다.")
-                                if resp and resp.text:
-                                    break
-                                if key_failed:
-                                    continue
+                            resp_text, _ = generate_content_with_fallback(
+                                contents=[
+                                    types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
+                                    prompt,
+                                ],
+                                api_keys=keys_to_try,
+                                models=candidate_models,
+                                config=types.GenerateContentConfig(temperature=0.1),
+                                log_subject=f"AuditAgent({md_path.name})",
+                                pacing_delay=0.0,
+                            )
 
-                            if not resp or not resp.text:
+                            if not resp_text:
                                 continue
 
-                            patch_text = resp.text.strip()
+                            patch_text = resp_text.strip()
                             patch_text = re.sub(r'^```(?:markdown)?\r?\n', '', patch_text)
                             patch_text = re.sub(r'\r?\n```$', '', patch_text).strip()
 
@@ -440,22 +429,23 @@ class AuditAgent:
                                 updated_md = updated_md.strip() + "\n\n" + patch_text + "\n"
                                 logger.info(f"💉 외과적 패치 본문 말미 결합: {issue.description}")
 
-                doc.close()
             except Exception as e:
                 logger.error(f"AI 외과적 보정 생성 중 오류: {e}")
+            finally:
+                if doc is not None:
+                    doc.close()
 
         # 3. 목차(TOC) 재구성
         updated_md = generate_toc_and_anchors(updated_md)
 
-        # 4. 품질 게이트 검증
+        # 4. 보정 본문 기록 후 품질 게이트 검증(불합격 시 즉시 백업본으로 롤백)
+        md_path.write_text(updated_md, encoding="utf-8")
         is_valid, violations = QualityGate.validate(updated_md, doc_file=md_path, require_metadata=True)
         if not is_valid:
             logger.warning(f"🚨 품질 게이트 불합격으로 롤백 수행: {violations}")
             self.backup_mgr.rollback(md_path, backup_file)
             return False, f"품질 게이트 검증 실패로 롤백되었습니다: {', '.join(violations)}", backup_file
 
-        # 5. 최종 안전 저장
-        md_path.write_text(updated_md, encoding="utf-8")
         logger.info(f"✅ 외과적 자율 보정 완료 및 저장: {md_path.name}")
         return True, "kordoc 규격에 따른 원문 대조 외과적 보정이 성공적으로 완료되었습니다.", backup_file
 

@@ -75,54 +75,55 @@ def is_valid_content_image(img_path: Path, has_caption: bool = False) -> bool:
             return False
 
         with open(img_path, "rb") as f:
-            head = f.read(512)
+            head = f.read(24)
 
-        width = 0
-        height = 0
+            width = 0
+            height = 0
 
-        # PNG 헤더 파싱
-        if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n":
-            width, height = struct.unpack(">LL", head[16:24])
+            # PNG 헤더 파싱
+            if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n":
+                width, height = struct.unpack(">LL", head[16:24])
 
-        # JPEG 헤더 파싱 (기본 프레임 마커 탐색 - 메모리 버퍼 재사용)
-        elif len(head) >= 2 and head[:2] == b"\xff\xd8":
-            try:
-                from io import BytesIO
-                buf = BytesIO(head)
-                buf.seek(2)
-                while True:
-                    b = buf.read(1)
-                    if not b:
-                        break
-                    if b != b"\xff":
-                        continue
-                    marker = buf.read(1)
-                    while marker == b"\xff":
-                        marker = buf.read(1)
-                    if not marker:
-                        break
-                    marker_val = ord(marker)
-                    # SOF0 ~ SOF3, SOF5 ~ SOF7, SOF9 ~ SOF11, SOF13 ~ SOF15 (이미지 크기 프레임)
-                    if marker_val in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
-                                      0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
-                        buf.seek(3, 1)  # 길이(2) + 정밀도(1) 건너뜀
-                        h_bytes = buf.read(2)
-                        w_bytes = buf.read(2)
-                        if len(h_bytes) == 2 and len(w_bytes) == 2:
-                            height, width = struct.unpack(">HH", h_bytes + w_bytes)
-                        break
-                    else:
-                        length_bytes = buf.read(2)
+            # JPEG 헤더 파싱 (EXIF/ICC 512B 초과 이미지 대응을 위해 파일 스트림에서 직접 SOF 마커 탐색)
+            elif len(head) >= 2 and head[:2] == b"\xff\xd8":
+                try:
+                    f.seek(2)
+                    while True:
+                        b = f.read(1)
+                        if not b:
+                            break
+                        if b != b"\xff":
+                            continue
+                        marker = f.read(1)
+                        while marker == b"\xff":
+                            marker = f.read(1)
+                        if not marker:
+                            break
+                        marker_val = ord(marker)
+                        # SOF0 ~ SOF3, SOF5 ~ SOF7, SOF9 ~ SOF11, SOF13 ~ SOF15 (이미지 크기 프레임)
+                        if marker_val in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                                          0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                            f.seek(3, 1)  # 길이(2) + 정밀도(1) 건너뜀
+                            h_bytes = f.read(2)
+                            w_bytes = f.read(2)
+                            if len(h_bytes) == 2 and len(w_bytes) == 2:
+                                height, width = struct.unpack(">HH", h_bytes + w_bytes)
+                            break
+                        if marker_val in (0xD8, 0xD9) or (0xD0 <= marker_val <= 0xD7):
+                            continue
+                        length_bytes = f.read(2)
                         if len(length_bytes) < 2:
                             break
                         length = struct.unpack(">H", length_bytes)[0]
-                        buf.seek(length - 2, 1)
-            except Exception:
-                pass
+                        if length < 2:
+                            break
+                        f.seek(length - 2, 1)
+                except Exception:
+                    pass
 
-        # GIF 헤더 파싱
-        elif len(head) >= 10 and head[:6] in (b"GIF87a", b"GIF89a"):
-            width, height = struct.unpack("<HH", head[6:10])
+            # GIF 헤더 파싱
+            elif len(head) >= 10 and head[:6] in (b"GIF87a", b"GIF89a"):
+                width, height = struct.unpack("<HH", head[6:10])
 
         # 해상도 파싱에 성공한 경우 엄격 판정
         if width > 0 and height > 0:
@@ -221,8 +222,11 @@ def is_valid_content_image(img_path: Path, has_caption: bool = False) -> bool:
                         row_offset = y * pix.width * n
                         for x in range(0, pix.width, step_x):
                             idx = row_offset + x * n
-                            r_val, g_val, b_val = samples[idx], samples[idx + 1], samples[idx + 2]
-                            colors.add((r_val, g_val, b_val))
+                            if n >= 3:
+                                colors.add((samples[idx], samples[idx + 1], samples[idx + 2]))
+                            elif n >= 1:
+                                gray_v = samples[idx]
+                                colors.add((gray_v, gray_v, gray_v))
                             if len(colors) > 24:
                                 break
                         if len(colors) > 24:
@@ -572,8 +576,9 @@ def heal_markdown_table_boundaries(markdown_text: str) -> str:
     text = re.sub(r'(<출처\s*:[^>]+>\.?)[ \t]*(#{1,6}\s+|[*+-]\s+|\|[^\n]+\|)', r'\1\n\n\2', text)
     # 2-4) 캡션 닫는 ')*' 직후 공백/개행 없이 헤딩(###)이 이어지는 경우 빈 줄(\n\n)로 분리
     text = re.sub(r'(\*\([^\n]+\)\*)[ \t]*(#{1,6}\s+)', r'\1\n\n\2', text)
-    # 2-5) 출처 태그, 마침표, 일반 본문 직후에 개행 없이 인라인으로 붙어버린 모든 헤딩(#{1,6} ) 앞에 빈 줄(\n\n) 강제 분리
-    text = re.sub(r'([^\n#])[ \t]*(#{1,6}\s+[^\n]+)', r'\1\n\n\2', text)
+    # 2-5) 출처 태그, 마침표, 일반 본문 직후에 개행 없이 인라인으로 붙어버린 다중 헤딩(#{2,6} ) 또는 문장 종결 직후 헤딩(# ) 분리
+    text = re.sub(r'([^\n#])[ \t]*(#{2,6}\s+[^\n]+)', r'\1\n\n\2', text)
+    text = re.sub(r'([>.!?\)\*])[ \t]*(#\s+[^\n]+)', r'\1\n\n\2', text)
 
     # 2-6) 불릿 하위나 4칸 이상 들여쓰기로 인해 마크다운 파서가 코드블록으로 오인식하는 표 행 앞의 들여쓰기 평탄화 (^|)
     text = re.sub(r'^[ \t]+(\|[^\n]+\|[ \t]*)$', r'\1', text, flags=re.MULTILINE)
@@ -805,17 +810,22 @@ def clean_markdown_typography(markdown_text: str) -> str:
                 pass
 
         # 1-2. 일반 텍스트 인라인 각주 정의 라인 감지 및 수거
+        # 일반 번호 항목('1) 추진 배경') 오삭제 방지를 위해 '용어: 설명' 형식이거나 본문에 해당 번호 인용이 존재할 때만 각주로 수거
         m_fn = footnote_def_pat.match(line)
         if m_fn:
             num_str = m_fn.group(1)
-            try:
-                num = int(num_str)
-                term = m_fn.group(2).strip() if m_fn.group(2) else ""
-                desc = m_fn.group(3).strip()
-                register_footnote(num, term, desc)
-                continue  # 본문 흐름에서 제거
-            except ValueError:
-                pass
+            term = m_fn.group(2).strip() if m_fn.group(2) else ""
+            desc = m_fn.group(3).strip()
+            has_body_citation = bool(
+                re.search(rf'(?:[^\d\s\(\[\-\*]{re.escape(num_str)}\)|\[\^{re.escape(num_str)}\])', markdown_text)
+            )
+            if term or has_body_citation:
+                try:
+                    num = int(num_str)
+                    register_footnote(num, term, desc)
+                    continue  # 본문 흐름에서 제거
+                except ValueError:
+                    pass
 
         # 2. 불릿 기호 체계 통일 및 계층형 들여쓰기 반영:
         #    - 1단계(대항목): □ (들여쓰기 0칸)
@@ -1118,17 +1128,25 @@ def resolve_citation_links(markdown_text: str, docs_dir: Optional[Path] = None) 
     return resolved_md
 
 
+def build_kordoc_command(extra_args: list[str]) -> list[str]:
+    """OS에 무관하게 안전하게(shell=False) 실행할 kordoc CLI 인자 리스트를 생성한다."""
+    kordoc_bin = shutil.which("kordoc")
+    if kordoc_bin:
+        return [kordoc_bin, *extra_args]
+    npx_bin = shutil.which("npx") or "npx"
+    return [npx_bin, "-y", "kordoc@^4", *extra_args]
+
+
 def run_kordoc_lint(md_path: Path) -> tuple[bool, str]:
     """kordoc CLI lint 검증을 수행하고 (통과여부, 출력메시지)를 반환한다.
     
-    로컬 시스템에 kordoc 명령어가 설치되어 있으면 직접 실행하고, 없으면 npx를 통해 호출한다.
+    로컬 시스템에 kordoc 명령어가 설치되어 있으면 직접 실행하고, 없으면 npx를 통해 shell=False로 안전하게 호출한다.
     """
     try:
-        kordoc_cmd = "kordoc" if shutil.which("kordoc") else "npx -y kordoc@^4"
-        cmd = f'cmd /c {kordoc_cmd} lint "{md_path.resolve()}"'
+        cmd_args = build_kordoc_command(["lint", str(md_path.resolve())])
         res = subprocess.run(
-            cmd,
-            shell=True,
+            cmd_args,
+            shell=False,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1289,7 +1307,8 @@ def stitch_adjacent_pdf_images(
 
                     curr_y = 0
                     for p in pixmaps:
-                        stitched_pix.copy(p, (0, curr_y, base_w, curr_y + p.height))
+                        p.set_origin(0, curr_y)
+                        stitched_pix.copy(p, p.irect)
                         curr_y += p.height
 
                     # search_dirs에서 각 체인 조각의 디스크 파일 매핑
@@ -1325,9 +1344,10 @@ def stitch_adjacent_pdf_images(
                 except Exception as chain_err:
                     logger.debug(f"인접 이미지 체인 병합 실패 (무시됨): {chain_err}")
 
-        doc.close()
     except Exception as e:
         logger.warning(f"수직 분할 이미지 병합 처리 중 오류: {e}")
+    finally:
+        doc.close()
 
     return updated_md
 
@@ -1426,9 +1446,10 @@ def clean_pdf_decorative_images(
                 updated_md = re.sub(tag_pat, '', updated_md)
                 logger.info(f"무의미한 장식 이미지 배제 완료: {file_name} ({reason})")
 
-        doc.close()
     except Exception as e:
         logger.warning(f"장식 이미지 배제 처리 중 오류 발생: {e}")
+    finally:
+        doc.close()
 
     return updated_md
 
@@ -1592,9 +1613,10 @@ def enrich_composite_overlay_images(
                                 except Exception as sub_err:
                                     logger.debug(f"부속 이미지 제거 중 오류: {sub_err}")
 
-        doc.close()
     except Exception as e:
         logger.warning(f"복합 오버레이 이미지 보강 처리 중 오류 발생: {e}")
+    finally:
+        doc.close()
 
     # 연속된 불필요 빈 줄 정리
     updated_md = re.sub(r'\n{3,}', '\n\n', updated_md)
@@ -1617,16 +1639,20 @@ def get_gemini_api_keys_list() -> list[str]:
 def is_gemini_key_permanently_exhausted(error: Exception) -> bool:
     """API 키 자체의 크레딧 고갈(402), 만료 또는 인증 실패(401/403)인지 판별한다 (다음 키로 넘어가야 함)."""
     err_str = str(error).upper()
-    return any(code in err_str for code in ("402", "DEPLETED", "PREPAYMENT", "401", "403", "PERMISSION_DENIED", "API_KEY_INVALID"))
+    if re.search(r'\b40[123]\b', err_str):
+        return True
+    return any(code in err_str for code in ("DEPLETED", "PREPAYMENT", "PERMISSION_DENIED", "API_KEY_INVALID", "UNAUTHENTICATED"))
 
 
 def is_gemini_rate_limited(error: Exception) -> bool:
     """특정 모델의 일시적 요청량 또는 분당/일일 할당량 초과(429)인지 판별한다 (다음 모델로 넘어가야 함)."""
     err_str = str(error).upper()
     # 402 선불 크레딧 소진은 키 영구 소진이므로 단순 rate limit에서 제외
-    if any(code in err_str for code in ("402", "DEPLETED", "PREPAYMENT")):
+    if re.search(r'\b402\b', err_str) or any(code in err_str for code in ("DEPLETED", "PREPAYMENT")):
         return False
-    return any(code in err_str for code in ("429", "RESOURCE_EXHAUSTED", "RATE_LIMIT", "QUOTA"))
+    if re.search(r'\b429\b', err_str):
+        return True
+    return any(code in err_str for code in ("RESOURCE_EXHAUSTED", "RATE_LIMIT", "QUOTA"))
 
 
 def is_gemini_key_exhausted_or_invalid(error: Exception) -> bool:

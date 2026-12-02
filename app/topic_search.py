@@ -9,16 +9,25 @@ import logging
 import math
 import os
 import re
+import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from app.config import DEFAULT_EMBEDDING_MODEL
 from app.utils import get_gemini_api_keys_list, is_gemini_key_permanently_exhausted
 
 logger = logging.getLogger("TopicSearch")
 
-# 지원 임베딩 모델 목록 (우선순위 순서)
-EMBEDDING_MODELS = ["gemini-embedding-001", "gemini-embedding-2"]
+# 임베딩 모델은 벡터 공간 비호환(gemini-embedding-001 vs gemini-embedding-2) 방지를 위해 단일 모델 고정
+EMBEDDING_MODELS = [DEFAULT_EMBEDDING_MODEL]
+
+
+def get_active_embedding_model() -> str:
+    """현재 활성 임베딩 모델명을 반환한다(GEMINI_EMBEDDING_MODEL 환경변수로 지정 가능)."""
+    custom = os.getenv("GEMINI_EMBEDDING_MODEL", "").strip()
+    return custom if custom else EMBEDDING_MODELS[0]
 
 
 def cosine_similarity(vec1: list[float], vec2: list[float]) -> float:
@@ -37,14 +46,23 @@ def cosine_similarity(vec1: list[float], vec2: list[float]) -> float:
 
 
 class EmbeddingCacheManager:
-    """임베딩 벡터를 디스크에 캐싱하여 불필요한 API 호출을 방지하는 관리자."""
+    """임베딩 벡터를 스레드 안전하게 디스크에 캐싱하여 불필요한 API 호출을 방지하는 관리자."""
 
     def __init__(self, cache_file: Path):
         self.cache_file = cache_file
+        self._lock = threading.Lock()
         self._dirty = False
         self._cache = self._load()
 
+    @staticmethod
+    def _make_key(text: str, model_name: Optional[str] = None) -> str:
+        """텍스트와 모델명을 조합한 캐시 키를 생성한다(기본 모델은 기존 캐시 하위 호환 유지)."""
+        active_model = model_name or get_active_embedding_model()
+        raw = text if active_model == DEFAULT_EMBEDDING_MODEL else f"{active_model}::{text}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
     def _load(self) -> dict:
+        """디스크에서 임베딩 캐시 JSON을 로드한다."""
         if self.cache_file.exists():
             try:
                 content = self.cache_file.read_text(encoding="utf-8")
@@ -53,42 +71,56 @@ class EmbeddingCacheManager:
                 logger.warning(f"임베딩 캐시 로드 실패 (새 캐시 생성): {e}")
         return {}
 
-    def get(self, text: str) -> Optional[list[float]]:
-        key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
-        entry = self._cache.get(key)
-        if entry and isinstance(entry, dict) and "embedding" in entry:
-            return entry["embedding"]
+    def get(self, text: str, model_name: Optional[str] = None) -> Optional[list[float]]:
+        """캐시된 임베딩 벡터를 스레드 안전하게 조회한다."""
+        key = self._make_key(text, model_name=model_name)
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry and isinstance(entry, dict) and "embedding" in entry:
+                return entry["embedding"]
         return None
 
-    def set(self, text: str, embedding: list[float]) -> None:
-        key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
-        self._cache[key] = {
-            "embedding": embedding,
-            "dim": len(embedding)
-        }
-        self._dirty = True
+    def set(self, text: str, embedding: list[float], model_name: Optional[str] = None) -> None:
+        """임베딩 벡터를 스레드 안전하게 캐시에 기록한다."""
+        key = self._make_key(text, model_name=model_name)
+        with self._lock:
+            self._cache[key] = {
+                "embedding": embedding,
+                "dim": len(embedding),
+            }
+            self._dirty = True
 
     def save(self) -> None:
-        if not self._dirty:
-            return
+        """변경된 캐시 스냅샷을 고유 임시파일로 원자적 저장한다."""
+        with self._lock:
+            if not self._dirty:
+                return
+            snapshot = json.dumps(self._cache, ensure_ascii=False)
+            self._dirty = False
+        temp_file = self.cache_file.with_name(f"{self.cache_file.name}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
-            temp_file = self.cache_file.with_suffix(".tmp")
-            temp_file.write_text(json.dumps(self._cache, ensure_ascii=False), encoding="utf-8")
+            temp_file.write_text(snapshot, encoding="utf-8")
             temp_file.replace(self.cache_file)
-            self._dirty = False
         except Exception as e:
+            with self._lock:
+                self._dirty = True
             logger.warning(f"임베딩 캐시 디스크 저장 실패: {e}")
+        finally:
+            temp_file.unlink(missing_ok=True)
 
 
 _cache_instances: dict[str, EmbeddingCacheManager] = {}
+_cache_instances_lock = threading.Lock()
+
 
 def get_cache_manager(cache_file: Path) -> EmbeddingCacheManager:
-    """캐시 파일별 단일 인스턴스를 유지하여 100MB 규모 JSON의 반복 역직렬화를 방지한다."""
+    """캐시 파일별 단일 인스턴스를 스레드 안전하게 유지하여 100MB 규모 JSON의 반복 역직렬화를 방지한다."""
     key = str(cache_file.resolve())
-    if key not in _cache_instances:
-        _cache_instances[key] = EmbeddingCacheManager(cache_file)
-    return _cache_instances[key]
+    with _cache_instances_lock:
+        if key not in _cache_instances:
+            _cache_instances[key] = EmbeddingCacheManager(cache_file)
+        return _cache_instances[key]
 
 
 def get_embedding(
@@ -102,9 +134,11 @@ def get_embedding(
     if not clean_text:
         return None
 
-    # 1. 캐시 조회
+    active_model = get_active_embedding_model()
+
+    # 1. 캐시 조회 (단일 임베딩 모델 네임스페이스)
     if cache:
-        cached_vec = cache.get(clean_text)
+        cached_vec = cache.get(clean_text, model_name=active_model)
         if cached_vec:
             return cached_vec
 
@@ -124,28 +158,27 @@ def get_embedding(
     truncated_text = clean_text[:4000]
 
     for cli in all_clients:
-        for model_name in EMBEDDING_MODELS:
-            try:
-                response = cli.models.embed_content(
-                    model=model_name,
-                    contents=truncated_text
-                )
-                if response and response.embeddings and len(response.embeddings) > 0:
-                    values = response.embeddings[0].values
-                    if values:
-                        if cache:
-                            cache.set(clean_text, values)
-                        return values
-            except Exception as e:
-                if is_gemini_key_permanently_exhausted(e):
-                    logger.warning(f"Gemini API 키 크레딧 소진(402) 또는 인증 오류 감지 ({e}). 다음 보조 키로 폴백합니다.")
-                    try:
-                        setattr(cli, "_key_exhausted", True)
-                    except Exception:
-                        pass
-                    break
-                logger.debug(f"임베딩 모델 '{model_name}' 호출 오류: {e}")
+        try:
+            response = cli.models.embed_content(
+                model=active_model,
+                contents=truncated_text
+            )
+            if response and response.embeddings and len(response.embeddings) > 0:
+                values = response.embeddings[0].values
+                if values:
+                    if cache:
+                        cache.set(clean_text, values, model_name=active_model)
+                    return values
+        except Exception as e:
+            if is_gemini_key_permanently_exhausted(e):
+                logger.warning(f"Gemini API 키 크레딧 소진(402) 또는 인증 오류 감지 ({e}). 다음 보조 키로 폴백합니다.")
+                try:
+                    setattr(cli, "_key_exhausted", True)
+                except Exception:
+                    pass
                 continue
+            logger.debug(f"임베딩 모델 '{active_model}' 호출 오류: {e}")
+            continue
 
     return None
 
@@ -459,6 +492,7 @@ def search_relevant_sections(topic: str, docs_dir: Path, top_k: int = 5) -> list
             "doc_id": cand["doc_id"],
             "title": cand["title"],
             "file_path": cand["file_path"],
+            "mtime": cand.get("mtime", 0.0),
             "score": cand["score"],
             "sections": relevant_sections
         })
@@ -681,9 +715,17 @@ def expand_search_profile_with_llm(
 }}
 """
 
-    model_candidates = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
+    from app.config import DEFAULT_GEMINI_MODELS
+    from app.gemini_client import resolve_gemini_models
 
     for cli in all_clients:
+        raw_key = getattr(cli, "_api_key", None)
+        cli_key = raw_key if isinstance(raw_key, str) else ""
+        model_candidates = (
+            resolve_gemini_models(cli_key, client=cli)
+            if cli_key
+            else list(DEFAULT_GEMINI_MODELS)
+        )
         for model_name in model_candidates:
             try:
                 response = cli.models.generate_content(

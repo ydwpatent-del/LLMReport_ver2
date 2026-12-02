@@ -43,6 +43,11 @@ class TopicReportItemResponse(BaseModel):
     ingested_at: str
     is_synthesized: bool = True
 
+class TopicReportDetailResponse(TopicReportItemResponse):
+    """보고서 상세 및 보정 결과 반환 DTO(content와 markdown 필드 모두 호환 제공)."""
+    content: str
+    markdown: str = ""
+
 class AsyncTaskResponse(BaseModel):
     """비동기 작업 등록 응답 DTO."""
     task_id: str
@@ -51,6 +56,13 @@ class AsyncTaskResponse(BaseModel):
 _generator_cache: Optional[TopicReportGenerator] = None
 _reviewer_cache: Optional[ReportReviewAgent] = None
 _exporter_cache: Optional[HtmlDocExporter] = None
+
+def reset_topic_router_caches() -> None:
+    """라우터 모듈의 전역 인스턴스 캐시를 초기화한다(테스트 환경 격리용)."""
+    global _generator_cache, _reviewer_cache, _exporter_cache
+    _generator_cache = None
+    _reviewer_cache = None
+    _exporter_cache = None
 
 def get_generator(settings: Settings = Depends(get_settings)) -> TopicReportGenerator:
     """TopicReportGenerator 의존성 주입 프로바이더 (설정 변경 대응)."""
@@ -144,7 +156,7 @@ def get_task_status_endpoint(
     return task
 
 @topic_router.get("/suggestions")
-async def get_topic_suggestions(settings: Settings = Depends(get_settings)):
+def get_topic_suggestions(settings: Settings = Depends(get_settings)):
     """WikiDB에 존재하는 문서 제목과 엔티티를 바탕으로 상위 추천 검색어 목록을 반환한다."""
     suggestions = []
     seen = set()
@@ -171,13 +183,13 @@ async def get_topic_suggestions(settings: Settings = Depends(get_settings)):
     return {"suggestions": suggestions}
 
 @topic_router.get("/reports", response_model=list[TopicReportItemResponse])
-async def list_topic_reports(generator: TopicReportGenerator = Depends(get_generator)):
+def list_topic_reports(generator: TopicReportGenerator = Depends(get_generator)):
     """생성되어 저장된 AI 보고서 목록을 최신순으로 반환한다."""
     reports = generator.get_all_reports()
     return reports
 
 @topic_router.get("/reports/{report_id}")
-async def get_topic_report_detail(
+def get_topic_report_detail(
     report_id: str,
     generator: TopicReportGenerator = Depends(get_generator)
 ):
@@ -188,7 +200,7 @@ async def get_topic_report_detail(
     return report
 
 @topic_router.delete("/reports/{report_id}")
-async def delete_topic_report_endpoint(
+def delete_topic_report_endpoint(
     report_id: str,
     generator: TopicReportGenerator = Depends(get_generator)
 ):
@@ -296,7 +308,7 @@ def review_topic_report_endpoint(
         logger.exception(f"보고서 검수 중 오류 발생: {e}")
         raise HTTPException(status_code=500, detail=f"보고서 검수 중 오류가 발생했습니다: {str(e)}")
 
-@topic_router.post("/reports/{report_id}/refine", response_model=TopicReportItemResponse)
+@topic_router.post("/reports/{report_id}/refine", response_model=TopicReportDetailResponse)
 def refine_topic_report_endpoint(
     report_id: str,
     req: TopicRefineRequest,
@@ -304,7 +316,7 @@ def refine_topic_report_endpoint(
     generator: TopicReportGenerator = Depends(get_generator),
     reviewer: ReportReviewAgent = Depends(get_reviewer)
 ):
-    """검수 피드백을 기반으로 자율 반추 루프(Self-Reflection Loop)를 통해 보고서를 최적화 갱신하고 결과를 반환한다."""
+    """검수 피드백을 기반으로 자율 반추 루프(Self-Reflection Loop)를 통해 보고서를 최적화 갱신하고 본문 포함 결과를 반환한다."""
     existing = generator.get_report_detail(report_id)
     if not existing:
         raise HTTPException(status_code=404, detail="해당 생성 보고서를 찾을 수 없습니다.")
@@ -328,6 +340,7 @@ def refine_topic_report_endpoint(
     updated_detail = generator.get_report_detail(report_id)
     if not updated_detail:
         raise HTTPException(status_code=500, detail="보정된 보고서 메타데이터 조회에 실패했습니다.")
+    updated_detail["markdown"] = updated_detail.get("content", "")
     return updated_detail
 
 @topic_router.post("/reports/{report_id}/refine/async", response_model=AsyncTaskResponse)

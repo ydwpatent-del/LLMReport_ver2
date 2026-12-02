@@ -39,6 +39,7 @@ class GDriveStorageManager:
         self.settings = settings or get_settings()
         self._drive_client_factory = drive_client_factory
         self._drive_service = None
+        self._thread_local = threading.local()
         self._lock = threading.Lock()
         self._assets_map_cache: Optional[dict[str, str]] = None
         self._reports_folder_id_cache: Optional[str] = None
@@ -74,13 +75,17 @@ class GDriveStorageManager:
         return self.is_api_configured or self.has_mirror_dir
 
     def _get_drive_service(self):
-        """Google Drive v3 API 서비스 객체를 지연 초기화하여 반환한다. 미설정 시 None 반환."""
-        if self._drive_service is not None:
-            return self._drive_service
-
+        """Google Drive v3 API 서비스 객체를 스레드 안전하게 지연 초기화하여 반환한다. 미설정 시 None 반환."""
         if self._drive_client_factory is not None:
-            self._drive_service = self._drive_client_factory()
-            return self._drive_service
+            with self._lock:
+                if self._drive_service is None:
+                    self._drive_service = self._drive_client_factory()
+                return self._drive_service
+
+        # googleapiclient httplib2 Resource는 스레드 비안전 객체이므로 스레드별 인스턴스로 격리
+        tls_service = getattr(self._thread_local, "drive_service", None)
+        if tls_service is not None:
+            return tls_service
 
         if not self.is_api_configured:
             return None
@@ -104,8 +109,9 @@ class GDriveStorageManager:
             else:
                 creds = Credentials.from_authorized_user_info(cred_info, scopes=scopes)
 
-            self._drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
-            return self._drive_service
+            service = build("drive", "v3", credentials=creds, cache_discovery=False)
+            self._thread_local.drive_service = service
+            return service
         except Exception as e:
             logger.warning(f"Google Drive API 클라이언트 초기화 폴백 (인증 미완료 또는 패키지 미설치): {e}")
             return None
@@ -118,10 +124,12 @@ class GDriveStorageManager:
         """WikiDB 내의 텍스트 데이터(manifest.json, docs/*.md, reports/*.md, assets_map.json)를
         단일 압축 파일(wiki_text_bundle.zip)로 패키징한다.
         """
+        import uuid
+
         wiki_db_dir = wiki_db_dir.resolve()
         out_path = (bundle_path or (wiki_db_dir / BUNDLE_FILENAME)).resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_zip = out_path.with_suffix(".zip.tmp")
+        temp_zip = out_path.with_name(f"{out_path.name}.{uuid.uuid4().hex[:8]}.tmp")
 
         docs_count = 0
         reports_count = 0
@@ -345,15 +353,19 @@ class GDriveStorageManager:
                     bundle_bytes = self._download_file_bytes(service, bundle_file_id)
                     if bundle_bytes:
                         if zipfile.is_zipfile(io.BytesIO(bundle_bytes)):
-                            temp_download = local_bundle.with_suffix(".zip.download")
-                            temp_download.write_bytes(bundle_bytes)
-                            ext_res = self.extract_text_bundle(temp_download, target_db)
-                            temp_download.replace(local_bundle)
-                            result.update({"bootstrapped": True, "source": "gdrive_api", **ext_res})
+                            import uuid
+                            temp_download = local_bundle.with_name(f"{local_bundle.name}.{uuid.uuid4().hex[:8]}.download")
+                            try:
+                                temp_download.write_bytes(bundle_bytes)
+                                ext_res = self.extract_text_bundle(temp_download, target_db)
+                                temp_download.replace(local_bundle)
+                                result.update({"bootstrapped": True, "source": "gdrive_api", **ext_res})
+                            finally:
+                                temp_download.unlink(missing_ok=True)
                         else:
                             logger.warning("⚠️ Google Drive에서 다운로드한 번들이 유효한 ZIP 파일이 아닙니다.")
 
-                # Google Drive 내 reports 하위 폴더에서 추가/최신 보고서 동기화
+                # Google Drive 내 reports 하위 폴더에서 추가/최신 보고서 동기화 (페이지네이션 + 경로 검증 + mtime 보호)
                 reports_folder_id = self._find_remote_file_id(
                     service,
                     name="reports",
@@ -361,20 +373,39 @@ class GDriveStorageManager:
                     mime_type="application/vnd.google-apps.folder",
                 )
                 if reports_folder_id:
-                    self._reports_folder_id_cache = reports_folder_id
-                    remote_reports = self._list_remote_files(service, parent_id=reports_folder_id)
-                    local_reports_dir = target_db / "reports"
+                    with self._lock:
+                        self._reports_folder_id_cache = reports_folder_id
+                    remote_reports = (
+                        self._list_remote_files_all(service, parent_id=reports_folder_id)
+                        if hasattr(self, "_list_remote_files_all")
+                        else self._list_remote_files(service, parent_id=reports_folder_id)
+                    )
+                    local_reports_dir = (target_db / "reports").resolve()
                     local_reports_dir.mkdir(parents=True, exist_ok=True)
                     for r_item in remote_reports:
-                        r_name = r_item.get("name", "")
-                        if not r_name.endswith(".md"):
+                        raw_name = r_item.get("name", "")
+                        safe_r_name = Path(raw_name).name
+                        if not safe_r_name.endswith(".md") or safe_r_name != raw_name or ".." in safe_r_name:
                             continue
+                        dest_report = (local_reports_dir / safe_r_name).resolve()
+                        if not dest_report.is_relative_to(local_reports_dir):
+                            continue
+                        # 로컬에 더 최신 파일이 있으면 덮어쓰지 않음
+                        remote_mtime_str = r_item.get("modifiedTime")
+                        if dest_report.exists() and remote_mtime_str:
+                            try:
+                                remote_ts = datetime.fromisoformat(remote_mtime_str.replace("Z", "+00:00")).timestamp()
+                                if dest_report.stat().st_mtime > remote_ts + 2.0:
+                                    continue
+                            except Exception:
+                                pass
                         r_bytes = self._download_file_bytes(service, r_item["id"])
                         if r_bytes:
-                            (local_reports_dir / r_name).write_bytes(r_bytes)
+                            dest_report.write_bytes(r_bytes)
                             result["pulled_reports"] += 1
 
-                self._assets_map_cache = None
+                with self._lock:
+                    self._assets_map_cache = None
                 return result
             except Exception as e:
                 logger.warning(f"Google Drive 원격 부트스트랩 중 오류 (로컬 캐시로 폴백): {e}")
@@ -388,27 +419,29 @@ class GDriveStorageManager:
             except Exception as e:
                 logger.warning(f"로컬 번들 자동 해제 실패: {e}")
 
-        self._assets_map_cache = None
+        with self._lock:
+            self._assets_map_cache = None
         return result
 
     # -------------------------------------------------------------------------
     # 4. 온디맨드(On-Demand) 이미지 에셋 페치 및 로컬 디스크 캐싱
     # -------------------------------------------------------------------------
     def _load_assets_map(self, wiki_db_dir: Path) -> dict[str, str]:
-        """WikiDB/assets_map.json 매핑 테이블을 메모리에 로드한다."""
-        if self._assets_map_cache is not None:
-            return self._assets_map_cache
+        """WikiDB/assets_map.json 매핑 테이블을 스레드 안전하게 메모리에 로드한다."""
+        with self._lock:
+            if self._assets_map_cache is not None:
+                return dict(self._assets_map_cache)
 
-        map_file = wiki_db_dir / ASSETS_MAP_FILENAME
-        if map_file.exists() and map_file.is_file():
-            try:
-                self._assets_map_cache = json.loads(map_file.read_text(encoding="utf-8"))
-                return self._assets_map_cache
-            except Exception as e:
-                logger.warning(f"assets_map.json 로드 실패: {e}")
+            map_file = wiki_db_dir / ASSETS_MAP_FILENAME
+            if map_file.exists() and map_file.is_file():
+                try:
+                    self._assets_map_cache = json.loads(map_file.read_text(encoding="utf-8"))
+                    return dict(self._assets_map_cache)
+                except Exception as e:
+                    logger.warning(f"assets_map.json 로드 실패: {e}")
 
-        self._assets_map_cache = {}
-        return self._assets_map_cache
+            self._assets_map_cache = {}
+            return {}
 
     def ensure_asset_file(
         self,
@@ -422,17 +455,35 @@ class GDriveStorageManager:
         clean_filename = urllib.parse.unquote(filename).strip()
         safe_filename = Path(clean_filename).name
 
+        # 경로 순회 문자 포함 시 즉시 차단
+        if (
+            not clean_doc_id
+            or clean_doc_id in (".", "..")
+            or "/" in clean_doc_id
+            or "\\" in clean_doc_id
+            or ".." in clean_doc_id
+            or Path(clean_doc_id).name != clean_doc_id
+            or not safe_filename
+            or safe_filename in (".", "..")
+            or ".." in safe_filename
+        ):
+            return None
+
         # 0) 로컬 디스크에 이미 존재하면 즉시 반환 (0ms 캐시 히트)
-        local_candidate = target_assets_dir / clean_doc_id / safe_filename
+        local_candidate = (target_assets_dir / clean_doc_id / safe_filename).resolve()
+        if not local_candidate.is_relative_to(target_assets_dir):
+            return None
         if local_candidate.exists() and local_candidate.is_file():
             return local_candidate
 
         # 1) 로컬 미러 폴더가 설정된 경우 미러에서 온디맨드 복사
         if self.has_mirror_dir and self.settings.gdrive_local_mirror_dir:
-            mirror_assets = self.settings.gdrive_local_mirror_dir / "assets"
+            mirror_assets = (self.settings.gdrive_local_mirror_dir / "assets").resolve()
             for cand_doc in (clean_doc_id, doc_id):
-                mirror_file = mirror_assets / cand_doc / safe_filename
-                if mirror_file.exists() and mirror_file.is_file():
+                if not cand_doc or "/" in cand_doc or "\\" in cand_doc or ".." in cand_doc:
+                    continue
+                mirror_file = (mirror_assets / cand_doc / safe_filename).resolve()
+                if mirror_file.is_relative_to(mirror_assets) and mirror_file.exists() and mirror_file.is_file():
                     local_candidate.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(mirror_file, local_candidate)
                     return local_candidate
@@ -460,7 +511,7 @@ class GDriveStorageManager:
         if not file_id and assets_map:
             lower_target = f"{clean_doc_id}/{safe_filename}".lower()
             for k, v in assets_map.items():
-                if k.lower() == lower_target or (clean_doc_id.lower() in k.lower() and k.lower().endswith(f"/{safe_filename.lower()}")):
+                if k.lower() == lower_target:
                     file_id = v
                     break
 
@@ -472,14 +523,18 @@ class GDriveStorageManager:
             return None
 
         try:
+            import uuid
             img_bytes = self._download_file_bytes(service, file_id)
             if not img_bytes:
                 return None
 
             local_candidate.parent.mkdir(parents=True, exist_ok=True)
-            temp_file = local_candidate.with_suffix(local_candidate.suffix + ".tmp")
-            temp_file.write_bytes(img_bytes)
-            temp_file.replace(local_candidate)
+            temp_file = local_candidate.with_name(f"{local_candidate.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                temp_file.write_bytes(img_bytes)
+                temp_file.replace(local_candidate)
+            finally:
+                temp_file.unlink(missing_ok=True)
             logger.info(f"Google Drive 온디맨드 이미지 캐싱 완료: {clean_doc_id}/{safe_filename} ({len(img_bytes)} bytes)")
             return local_candidate
         except Exception as e:
@@ -795,14 +850,12 @@ class GDriveStorageManager:
         parent_id: str,
         mime_type: str = "application/octet-stream",
     ) -> Optional[str]:
+        """로컬 파일을 Google Drive 대상 폴더에 업로드하거나 기존 파일을 갱신한다."""
+        from googleapiclient.http import MediaFileUpload
+
         size = local_path.stat().st_size if local_path.exists() else 0
         use_resumable = size > 1024 * 512
-        try:
-            from googleapiclient.http import MediaFileUpload
-
-            media = MediaFileUpload(str(local_path), mimetype=mime_type, resumable=use_resumable, chunksize=1024 * 1024)
-        except Exception:
-            media = None
+        media = MediaFileUpload(str(local_path), mimetype=mime_type, resumable=use_resumable, chunksize=1024 * 1024)
 
         existing_id = self._find_remote_file_id(service, name=local_path.name, parent_id=parent_id)
         if existing_id:
@@ -811,7 +864,7 @@ class GDriveStorageManager:
             metadata = {"name": local_path.name, "parents": [parent_id]}
             req = service.files().create(body=metadata, media_body=media, fields="id")
 
-        if use_resumable and media is not None:
+        if use_resumable:
             response = None
             while response is None:
                 _, response = req.next_chunk()
@@ -822,12 +875,21 @@ class GDriveStorageManager:
 
 
 _gdrive_instance: Optional[GDriveStorageManager] = None
+_gdrive_instance_lock = threading.Lock()
 
 
 def get_gdrive_storage(settings: Optional[Settings] = None) -> GDriveStorageManager:
-    """전역 GDriveStorageManager 인스턴스를 반환한다."""
+    """전역 GDriveStorageManager 인스턴스를 스레드 안전하게 반환한다."""
     global _gdrive_instance
     target_settings = settings or get_settings()
-    if _gdrive_instance is None or _gdrive_instance.settings is not target_settings:
-        _gdrive_instance = GDriveStorageManager(settings=target_settings)
-    return _gdrive_instance
+    with _gdrive_instance_lock:
+        if _gdrive_instance is None or _gdrive_instance.settings is not target_settings:
+            _gdrive_instance = GDriveStorageManager(settings=target_settings)
+        return _gdrive_instance
+
+
+def reset_gdrive_storage_cache() -> None:
+    """전역 GDriveStorageManager 싱글톤 캐시를 초기화한다(테스트 환경 격리용)."""
+    global _gdrive_instance
+    with _gdrive_instance_lock:
+        _gdrive_instance = None

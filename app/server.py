@@ -10,13 +10,19 @@ import urllib.parse
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, HTTPException, UploadFile, File, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from app.config import Settings, get_settings
-from app.manifest import ManifestManager, DocumentEntry
+from app.manifest import (
+    ManifestManager,
+    DocumentEntry,
+    clean_markdown_title_text,
+    is_raw_document_title,
+)
 from app.ingest_agent import IngestAgent
 from app.utils import safe_remove_file, safe_remove_dir
 from app.topic_router import topic_router
@@ -28,6 +34,27 @@ logger = logging.getLogger(__name__)
 AUTH_COOKIE_NAME = "wiki_auth_token"
 LOGIN_MAX_FAILURES = 5
 LOGIN_LOCKOUT_SECONDS = 900  # 15분 차단
+MAX_TRACKED_LOGIN_IPS = 1000
+
+
+def _is_within_dir(target_path: Path, base_dir: Path) -> bool:
+    """대상 경로가 기준 디렉터리 내부에 위치하는지 Path Traversal을 검증한다."""
+    try:
+        return target_path.resolve().is_relative_to(base_dir.resolve())
+    except Exception:
+        return False
+
+
+def _is_safe_path_segment(segment: str) -> bool:
+    """단일 파일/디렉터리 식별자 세그먼트에 경로 순회 문자가 없는지 검증한다."""
+    clean = (segment or "").strip()
+    return bool(
+        clean
+        and clean not in (".", "..")
+        and "/" not in clean
+        and "\\" not in clean
+        and ".." not in clean
+    )
 
 
 def _compute_pin_token(pin: str, salt_suffix: str = "") -> str:
@@ -189,8 +216,20 @@ def create_app(
     app.dependency_overrides[get_settings] = lambda: settings
     app.include_router(topic_router)
 
-    # IP별 로그인/인증 실패 횟수 및 잠금 시각 기록용 테이블
+    # IP별 로그인/인증 실패 횟수 및 잠금 시각 기록용 테이블 (최대 MAX_TRACKED_LOGIN_IPS 상한)
     failed_login_attempts: dict[str, tuple[int, float]] = {}
+
+    def _prune_failed_login_attempts(now_ts: float) -> None:
+        """만료된 로그인 실패 기록을 정리하고 테이블 크기를 상한 이내로 제한한다."""
+        expired_ips = [
+            ip for ip, (_, ts) in failed_login_attempts.items()
+            if now_ts - ts >= LOGIN_LOCKOUT_SECONDS
+        ]
+        for ip in expired_ips:
+            failed_login_attempts.pop(ip, None)
+        while len(failed_login_attempts) >= MAX_TRACKED_LOGIN_IPS:
+            oldest_ip = min(failed_login_attempts, key=lambda k: failed_login_attempts[k][1])
+            failed_login_attempts.pop(oldest_ip, None)
 
     def _get_client_ip(req: Request) -> str:
         """프록시(Cloud Run 등) 환경을 고려하여 실제 클라이언트 IP를 추출한다."""
@@ -199,10 +238,10 @@ def create_app(
             return xff.split(",")[0].strip()
         return req.client.host if req.client else "127.0.0.1"
 
-    def _apply_security_headers(resp):
+    def _apply_security_headers(resp, allow_sameorigin_frame: bool = False):
         """표준 웹 보안 헤더(MIME 스니핑 방지, 클릭재킹 방지, 리퍼러 보호)를 응답에 강제 부착한다."""
         resp.headers["X-Content-Type-Options"] = "nosniff"
-        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Frame-Options"] = "SAMEORIGIN" if allow_sameorigin_frame else "DENY"
         resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         return resp
 
@@ -212,6 +251,7 @@ def create_app(
         active_pin = (settings.wiki_access_pin or "").strip()
         path = request.url.path
         client_ip = _get_client_ip(request)
+        allow_sameorigin = path.startswith("/api/topic/reports/") and path.endswith("/export/html")
 
         # 1. IP 잠금 상태 확인 (5회 실패 시 15분간 차단)
         now = time.time()
@@ -250,6 +290,7 @@ def create_app(
                 if not is_authenticated:
                     # 잘못된 X-Wiki-Pin 헤더가 전송된 경우 실패 카운트 누적
                     if header_pin:
+                        _prune_failed_login_attempts(now)
                         prev_cnt, _ = failed_login_attempts.get(client_ip, (0, 0.0))
                         failed_login_attempts[client_ip] = (prev_cnt + 1, now)
 
@@ -262,8 +303,8 @@ def create_app(
 
         response = await call_next(request)
 
-        # 2. 표준 웹 보안 헤더 부착
-        _apply_security_headers(response)
+        # 2. 표준 웹 보안 헤더 부착 (/export/html 인쇄용 iframe은 SAMEORIGIN 허용)
+        _apply_security_headers(response, allow_sameorigin_frame=allow_sameorigin)
 
         # 3. 민감 API 및 정적 자산 캐시 제어
         if path.startswith("/static") or path.startswith("/api") or path == "/":
@@ -380,7 +421,7 @@ def create_app(
         raise HTTPException(status_code=404, detail="Favicon not found")
 
     @app.get("/api/documents", response_model=list[DocumentResponse])
-    async def list_documents():
+    def list_documents():
         """인제스트된 모든 문서 목록을 반환한다.
         
         중복 방지: 동일 파일에 대해 completed 상태가 존재하면 과거의 processing 좀비 항목은 제외하고 최신 1건만 노출한다.
@@ -402,24 +443,15 @@ def create_app(
 
         result = list(unique_by_hash.values())
 
-        # 마크다운 H1 제목 기반 자가 치유 (제목이 파일명 형식이거나 누락된 경우)
+        # 마크다운 H1 제목 기반 자가 치유 (제목이 파일명 형식이거나 누락된 경우에만 적용, 식별자 밑줄 보존)
         for doc_item in result:
             md_path = Path(doc_item.target_md_path) if doc_item.target_md_path else None
-            orig_stem = Path(doc_item.original_filename).stem if doc_item.original_filename else ""
-            is_raw_name = (
-                not doc_item.title or 
-                doc_item.title == doc_item.original_filename or 
-                doc_item.title == orig_stem or 
-                doc_item.title.startswith("file") or 
-                re.match(r'^\d{8}_[a-zA-Z0-9_-]+$', doc_item.title)
-            )
-            if is_raw_name and md_path and md_path.exists() and md_path.is_file():
+            if is_raw_document_title(doc_item.title, doc_item.original_filename) and md_path and md_path.exists() and md_path.is_file():
                 try:
                     sample = md_path.read_text(encoding="utf-8", errors="replace")[:4096]
                     h1_match = re.search(r'^#\s+(.+)$', sample, re.MULTILINE)
                     if h1_match:
-                        cleaned = re.sub(r'\[([^\]]+)\]\([^\)]+\)', r'\1', h1_match.group(1).strip())
-                        cleaned = re.sub(r'[*_`]', '', cleaned).strip()
+                        cleaned = clean_markdown_title_text(h1_match.group(1))
                         if cleaned:
                             doc_item.title = cleaned
                 except Exception:
@@ -428,7 +460,7 @@ def create_app(
         return sorted(result, key=lambda d: d.ingested_at, reverse=True)
 
     @app.get("/api/documents/{doc_id:path}", response_model=DocumentDetailResponse)
-    async def get_document_detail(doc_id: str):
+    def get_document_detail(doc_id: str):
         """특정 문서의 메타데이터와 마크다운 본문을 반환한다.
         
         자가 치유(Self-Healing): target_md_path 경로가 누락되었거나 불일치할 경우 디스크에서 실존 완본을 즉시 탐색하여 복구한다.
@@ -463,12 +495,11 @@ def create_app(
                 manifest_mgr.add_or_update_document(doc)
                 logger.info(f"문서 상세 조회 중 자가 치유 성공: {doc.title} -> {best_md.name}")
 
-        # 마크다운 본문의 H1 대제목을 감지하여 제목 동기화 보장
-        if content:
+        # 마크다운 본문의 H1 대제목 동기화 (파일명/기계식 ID 형태일 때만 보정하여 커스텀 제목 보존)
+        if content and is_raw_document_title(doc.title, doc.original_filename):
             h1_match = re.search(r'^#\s+(.+)$', content[:4096], re.MULTILINE)
             if h1_match:
-                cleaned_title = re.sub(r'\[([^\]]+)\]\([^\)]+\)', r'\1', h1_match.group(1).strip())
-                cleaned_title = re.sub(r'[*_`]', '', cleaned_title).strip()
+                cleaned_title = clean_markdown_title_text(h1_match.group(1))
                 if cleaned_title and doc.title != cleaned_title:
                     doc.title = cleaned_title
                     manifest_mgr.add_or_update_document(doc)
@@ -487,60 +518,77 @@ def create_app(
         )
 
     @app.delete("/api/documents/{doc_id}")
-    async def delete_document(doc_id: str):
-        """특정 문서를 삭제하고, WikiDB 내의 마크다운 파일 및 에셋 이미지들을 전면 삭제한다."""
+    def delete_document(doc_id: str):
+        """특정 문서를 삭제하고, WikiDB 내의 마크다운 파일 및 에셋 이미지들을 경계 검증 후 안전하게 삭제한다."""
+        raw_unquoted = urllib.parse.unquote(doc_id).strip()
+        if not _is_safe_path_segment(raw_unquoted):
+            raise HTTPException(status_code=400, detail="유효하지 않은 문서 식별자입니다.")
+
         doc = _find_document_entry(doc_id, manifest_mgr)
-        target_id = doc.id if doc else urllib.parse.unquote(doc_id).strip()
+        target_id = doc.id if doc else raw_unquoted
+        if not _is_safe_path_segment(target_id):
+            raise HTTPException(status_code=400, detail="유효하지 않은 문서 식별자입니다.")
 
         # 클라우드 모드(Google Drive 원격 스토리지)에서는 모바일 오터치 및 침해로 인한 원본 문서 삭제 차단
-        is_report = target_id.startswith("REPORT_") or doc_id.startswith("REPORT_")
+        is_report = target_id.startswith("REPORT_") or raw_unquoted.startswith("REPORT_")
         if settings.storage_mode == "gdrive" and not is_report:
             raise HTTPException(
                 status_code=403,
                 detail="클라우드(웹) 모드에서는 원본 지식 DB 문서를 삭제할 수 없습니다. 원본 관리는 로컬 PC에서 수행해 주세요."
             )
 
-        # 1. 마크다운 파일 안전 삭제
+        # 1. 마크다운 파일 경계 검증 후 안전 삭제
         deleted_files = []
+        reports_dir = settings.wiki_db_dir / "reports"
         if doc and doc.target_md_path:
             md_path = Path(doc.target_md_path)
-            if md_path.exists():
+            if md_path.exists() and (
+                _is_within_dir(md_path, settings.docs_dir)
+                or _is_within_dir(md_path, reports_dir)
+                or _is_within_dir(md_path, settings.wiki_db_dir)
+            ):
                 safe_remove_file(md_path)
                 deleted_files.append(str(md_path))
 
-        # 기본 docs_dir 내 md 파일도 안전 삭제
-        for candidate_name in [f"{target_id}.md", f"{doc_id}.md"]:
+        # 기본 docs_dir 내 md 파일도 경계 검증 후 안전 삭제
+        for candidate_name in {f"{target_id}.md", f"{raw_unquoted}.md"}:
             cand_path = settings.docs_dir / candidate_name
-            if cand_path.exists():
+            if _is_within_dir(cand_path, settings.docs_dir) and cand_path.exists():
                 safe_remove_file(cand_path)
                 deleted_files.append(str(cand_path))
 
-        # AI 생성 보고서 디렉터리(reports_dir) 내 md 파일도 안전 삭제
-        reports_dir = settings.wiki_db_dir / "reports"
+        # AI 생성 보고서 디렉터리(reports_dir) 내 md 파일도 경계 검증 후 안전 삭제
         if reports_dir.exists():
-            for cand_report in [f"{target_id}.md", f"{doc_id}.md"]:
+            for cand_report in {f"{target_id}.md", f"{raw_unquoted}.md"}:
                 cand_report_path = reports_dir / cand_report
-                if cand_report_path.exists():
+                if _is_within_dir(cand_report_path, reports_dir) and cand_report_path.exists():
                     safe_remove_file(cand_report_path)
                     deleted_files.append(str(cand_report_path))
-            if target_id.startswith("REPORT_") or doc_id.startswith("REPORT_"):
+            if is_report:
                 for f in reports_dir.glob("*.md"):
-                    if f.stem == target_id or f.stem == doc_id or target_id in f.stem or doc_id in f.stem:
+                    if _is_within_dir(f, reports_dir) and f.stem in (target_id, raw_unquoted):
                         safe_remove_file(f)
                         deleted_files.append(str(f))
 
-        # 2. 에셋 디렉터리 및 내부 이미지 전면 안전 삭제
+        # 2. 에셋 디렉터리 및 내부 이미지 경계 검증 후 전면 안전 삭제
         deleted_asset_dirs = []
-        for candidate_dir_name in [target_id, doc_id]:
+        for candidate_dir_name in {target_id, raw_unquoted}:
+            if not _is_safe_path_segment(candidate_dir_name):
+                continue
             asset_path = settings.assets_dir / candidate_dir_name
-            if asset_path.exists() and asset_path.is_dir():
+            if (
+                _is_within_dir(asset_path, settings.assets_dir)
+                and asset_path.resolve() != settings.assets_dir.resolve()
+                and asset_path.exists()
+                and asset_path.is_dir()
+            ):
                 safe_remove_dir(asset_path)
                 deleted_asset_dirs.append(str(asset_path))
 
         # 3. manifest에서 제거
         manifest_mgr.delete_document(target_id)
-        if doc_id != target_id:
-            manifest_mgr.delete_document(doc_id)
+        if raw_unquoted != target_id:
+            manifest_mgr.delete_document(raw_unquoted)
 
         logger.info(f"문서 삭제 완료: ID={target_id}, 마크다운={deleted_files}, 에셋={deleted_asset_dirs}")
         return {
@@ -551,7 +599,7 @@ def create_app(
         }
 
     @app.post("/api/documents/{doc_id}/audit")
-    async def audit_document_endpoint(doc_id: str):
+    def audit_document_endpoint(doc_id: str):
         """특정 문서의 무결성 및 품질 검사를 단독 실행한다 (Dry-Run)."""
         doc = _find_document_entry(doc_id, manifest_mgr)
         if not doc:
@@ -578,7 +626,7 @@ def create_app(
         return report.to_dict()
 
     @app.post("/api/documents/{doc_id}/heal")
-    async def heal_document_endpoint(doc_id: str):
+    def heal_document_endpoint(doc_id: str):
         """특정 문서의 품질 결함에 대해 자율 치유(Tier 1 서식 정돈 / Tier 2 완본 재인제스트)를 실행한다."""
         doc = _find_document_entry(doc_id, manifest_mgr)
         if not doc:
@@ -623,16 +671,23 @@ def create_app(
         }
 
     @app.get("/api/assets/{doc_id}/{filename:path}")
-    async def serve_asset(doc_id: str, filename: str):
+    def serve_asset(doc_id: str, filename: str):
         """추출된 이미지 및 도표 에셋 파일을 반환한다.
         로컬 캐시에 파일이 없을 경우 Google Drive 온디맨드 스트리밍/캐싱으로 자동 복구한다.
         """
-        clean_doc_id = urllib.parse.unquote(doc_id)
-        clean_filename = urllib.parse.unquote(filename)
+        clean_doc_id = urllib.parse.unquote(doc_id).strip()
+        clean_filename = urllib.parse.unquote(filename).strip()
         safe_filename = Path(clean_filename).name
 
+        # 온디맨드 페치 이전에 doc_id 경로 순회 선차단
+        if not _is_safe_path_segment(clean_doc_id) or not _is_safe_path_segment(safe_filename):
+            raise HTTPException(status_code=403, detail="허용되지 않은 파일 경로입니다.")
+
         target_dir = settings.assets_dir / clean_doc_id
-        if not target_dir.exists():
+        if not _is_within_dir(target_dir, settings.assets_dir):
+            raise HTTPException(status_code=403, detail="허용되지 않은 파일 경로입니다.")
+
+        if not target_dir.exists() and _is_safe_path_segment(doc_id):
             target_dir = settings.assets_dir / doc_id
 
         if not target_dir.exists() and settings.assets_dir.exists():
@@ -662,16 +717,14 @@ def create_app(
         if not file_path.exists() or not file_path.is_file():
             raise HTTPException(status_code=404, detail=f"이미지 파일을 찾을 수 없습니다: {filename}")
 
-        # 에셋 디렉터리 경로 이탈(Path Traversal) 검증
-        try:
-            file_path.resolve().relative_to(settings.assets_dir.resolve())
-        except ValueError:
+        # 에셋 디렉터리 경로 이탈(Path Traversal) 최종 검증
+        if not _is_within_dir(file_path, settings.assets_dir):
             raise HTTPException(status_code=403, detail="허용되지 않은 파일 경로입니다.")
 
         return FileResponse(file_path)
 
     @app.post("/api/scan")
-    async def trigger_scan():
+    def trigger_scan():
         """환경(로컬 Source 폴더 / 클라우드 Google Drive 원격 스토리지)에 따라 적절한 동기화를 수행한다."""
         # 1. 로컬 모드: 인제스트 에이전트가 존재하면 Source 폴더 수동 스캔
         if agent is not None:
@@ -742,15 +795,15 @@ def create_app(
         with open(target_path, "wb") as buffer:
             buffer.write(file_content)
         
-        # 에이전트가 존재하면 즉시 변환 처리
+        # 에이전트가 존재하면 워커 스레드풀에서 비블로킹 변환 처리
         if agent is not None:
-            agent.process_file(target_path)
+            await run_in_threadpool(agent.process_file, target_path)
 
         return {"filename": safe_name, "message": "파일 업로드 및 처리 완료"}
 
 
     @app.post("/api/reconcile")
-    async def trigger_reconcile():
+    def trigger_reconcile():
         """디스크의 마크다운 및 에셋과 Manifest 간의 동기화 및 자가 치유를 즉시 수행한다."""
         result = manifest_mgr.reconcile_with_disk(settings.docs_dir, settings.assets_dir)
         return {
@@ -759,7 +812,7 @@ def create_app(
         }
 
     @app.post("/api/cloud/sync")
-    async def trigger_cloud_sync():
+    def trigger_cloud_sync():
         """클라우드/스마트폰 화면에서 Google Drive 원격 번들 및 신규 보고서를 수동 동기화한다."""
         sync_res = gdrive_storage.bootstrap_from_remote(settings.wiki_db_dir) if gdrive_storage else {}
         heal_res = manifest_mgr.reconcile_with_disk(settings.docs_dir, settings.assets_dir)
@@ -770,7 +823,7 @@ def create_app(
         }
 
     @app.get("/api/stats")
-    async def get_stats():
+    def get_stats():
         """저장소 및 문서 통계 요약을 반환한다."""
         docs = manifest_mgr.get_all_documents()
         completed = sum(1 for d in docs if d.status == "completed")

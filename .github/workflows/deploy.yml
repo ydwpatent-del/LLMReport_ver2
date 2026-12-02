@@ -5,6 +5,10 @@ on:
     branches:
       - master
       - main
+  pull_request:
+    branches:
+      - master
+      - main
 
 env:
   PROJECT_ID: gen-lang-client-0716793801
@@ -28,32 +32,20 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest httpx
+          pip install -r requirements-dev.txt
 
-      - name: Run Core Tests
+      - name: Run Full Test Suite
         run: |
-          pytest tests/test_server.py tests/test_gdrive_storage.py tests/test_ingest_agent.py tests/test_api_key_fallback.py -v
+          pytest -v
 
   deploy:
     name: Deploy to Cloud Run
     needs: test
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-
-      # 시크릿으로부터 gdrive_credentials.json 파일을 복원하여 Docker 빌드에 안전하게 포함
-      - name: Restore Google Drive Credentials File
-        env:
-          CREDS: ${{ secrets.GDRIVE_CREDENTIALS_JSON || secrets.GCP_SA_KEY }}
-        run: |
-          if [ -n "$CREDS" ]; then
-            printf '%s' "$CREDS" > gdrive_credentials.json
-            echo "Successfully restored gdrive_credentials.json from Secret."
-          else
-            echo "Warning: No credentials secret found. Proceeding without file."
-          fi
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v2
@@ -80,8 +72,8 @@ jobs:
           creds_json = os.environ.get('GDRIVE_CREDENTIALS_JSON', '')
           with open('env.yaml', 'w', encoding='utf-8') as f:
               f.write('STORAGE_MODE: \"gdrive\"\n')
-              f.write(f'WIKI_ACCESS_PIN: \"{pin}\"\n')
-              f.write(f'GDRIVE_FOLDER_ID: \"{folder}\"\n')
+              f.write(f'WIKI_ACCESS_PIN: {json.dumps(pin)}\n')
+              f.write(f'GDRIVE_FOLDER_ID: {json.dumps(folder)}\n')
               f.write(f'GDRIVE_CREDENTIALS_JSON: {json.dumps(creds_json)}\n')
               f.write(f'GEMINI_API_KEY: {json.dumps(api_key)}\n')
               if api_key_fb:

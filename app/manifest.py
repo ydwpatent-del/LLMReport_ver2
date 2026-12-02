@@ -1,6 +1,8 @@
 import json
 import logging
+import os
 import re
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,6 +10,28 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("ManifestManager")
+
+
+def clean_markdown_title_text(raw_title: str) -> str:
+    """마크다운 제목에서 링크·볼드·기울임·인라인 코드만 제거하고 식별자 내 밑줄(_)은 보존한다."""
+    cleaned = re.sub(r'\[([^\]]+)\]\([^\)]+\)', r'\1', raw_title.strip())
+    cleaned = re.sub(r'(?<!\w)_([^_]+)_(?!\w)', r'\1', cleaned)
+    cleaned = re.sub(r'[*`]', '', cleaned)
+    cleaned = re.sub(r'<!--.*?-->', '', cleaned)
+    return cleaned.strip()
+
+
+def is_raw_document_title(title: str, original_filename: str = "") -> bool:
+    """문서 제목이 비어있거나 원본 파일명/기계식 ID 형태인지 판별한다."""
+    orig_stem = Path(original_filename).stem if original_filename else ""
+    return bool(
+        not title
+        or title == original_filename
+        or (orig_stem and title == orig_stem)
+        or title.startswith("file")
+        or re.match(r'^\d{8}_[a-zA-Z0-9_-]+$', title)
+    )
+
 
 def _extract_title_from_markdown(file_path: Path) -> Optional[str]:
     """마크다운 파일의 앞부분에서 레벨 1 헤더(# 제목)를 추출하고 인라인 서식을 정제한다."""
@@ -19,12 +43,7 @@ def _extract_title_from_markdown(file_path: Path) -> Optional[str]:
         match = re.search(r'^#\s+(.+)$', sample, re.MULTILINE)
         if not match:
             return None
-        raw_title = match.group(1).strip()
-        # 마크다운 서식 정제 (링크 [text](url) -> text, 볼드/이탤릭/인라인 코드 제거)
-        cleaned = re.sub(r'\[([^\]]+)\]\([^\)]+\)', r'\1', raw_title)
-        cleaned = re.sub(r'[*_`]', '', cleaned)
-        cleaned = re.sub(r'<!--.*?-->', '', cleaned)
-        cleaned = cleaned.strip()
+        cleaned = clean_markdown_title_text(match.group(1))
         return cleaned if cleaned else None
     except Exception as e:
         logger.warning(f"마크다운 제목 추출 실패 ({file_path.name}): {e}")
@@ -57,7 +76,21 @@ class ManifestManager:
     def __init__(self, manifest_path: Path):
         self.manifest_path = manifest_path
         self._lock = threading.Lock()
+        self._loaded_mtime_ns: int = -1
         with self._lock:
+            self._data = self._load()
+
+    def _current_mtime_ns(self) -> int:
+        """디스크 상 manifest.json의 mtime_ns를 반환한다(미존재 시 -1)."""
+        try:
+            return self.manifest_path.stat().st_mtime_ns if self.manifest_path.exists() else -1
+        except OSError:
+            return -1
+
+    def _reload_if_changed_locked(self) -> None:
+        """락 보유 상태에서 외부 갱신 여부를 확인해 필요 시 디스크에서 재로드한다."""
+        disk_mtime_ns = self._current_mtime_ns()
+        if disk_mtime_ns != self._loaded_mtime_ns:
             self._data = self._load()
 
     def _load(self) -> ManifestData:
@@ -66,6 +99,7 @@ class ManifestManager:
             try:
                 with open(self.manifest_path, "r", encoding="utf-8") as f:
                     content = json.load(f)
+                self._loaded_mtime_ns = self._current_mtime_ns()
                 return ManifestData.model_validate(content)
             except Exception as e:
                 # 손상 파일을 조용히 버리지 않는다 — 반드시 로그와 백업 흔적을 남긴다
@@ -78,16 +112,36 @@ class ManifestManager:
                     logger.error(f"손상된 manifest 백업 저장: {backup_path.name}")
                 except Exception as backup_e:
                     logger.error(f"manifest 백업 저장 실패 (추가 조치 필요): {backup_e}")
+        self._loaded_mtime_ns = -1
         return ManifestData()
 
     def _save(self) -> None:
-        """manifest.json을 원자적으로 파일에 저장한다."""
+        """manifest.json을 고유 임시파일과 fsync를 사용해 원자적으로 저장한다."""
         self._data.last_updated = datetime.now(timezone.utc).isoformat()
         self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self.manifest_path.with_suffix(".tmp")
-        with open(temp_path, "w", encoding="utf-8") as f:
-            json.dump(self._data.model_dump(), f, ensure_ascii=False, indent=2)
-        temp_path.replace(self.manifest_path)
+        tmp_name: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(self.manifest_path.parent),
+                prefix=f".{self.manifest_path.stem}_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_f:
+                tmp_name = tmp_f.name
+                json.dump(self._data.model_dump(), tmp_f, ensure_ascii=False, indent=2)
+                tmp_f.flush()
+                os.fsync(tmp_f.fileno())
+            os.replace(tmp_name, self.manifest_path)
+            self._loaded_mtime_ns = self._current_mtime_ns()
+        except Exception:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            raise
 
     def is_duplicate(self, file_hash: str) -> bool:
         """해당 해시를 가진 완료(completed) 또는 최근 처리 중(processing) 상태의 문서가 이미 존재하는지 검사한다.
@@ -111,19 +165,21 @@ class ManifestManager:
             return False
 
     def get_document(self, doc_id: str) -> Optional[DocumentEntry]:
-        """문서 ID로 메타데이터를 조회한다. 인메모리 캐시를 사용한다."""
+        """문서 ID로 메타데이터 사본을 조회한다(외부 갱신 감지 시 자동 리로드)."""
         with self._lock:
-            # 단일 프로세스 환경: 디스크 재로드 없이 인메모리 상태 반환
-            return self._data.documents.get(doc_id)
+            self._reload_if_changed_locked()
+            doc = self._data.documents.get(doc_id)
+            return doc.model_copy() if doc else None
 
     def get_all_documents(self) -> list[DocumentEntry]:
-        """모든 문서 목록을 반환한다.
+        """모든 문서 목록의 사본을 반환한다.
 
         alias 중복 제거: 동일 file_hash + completed 상태 항목이 여러 개인 경우
         target_md_path가 더 긴 항목(실존 파일에 가까운 경로) 1건만 반환한다.
         """
         with self._lock:
-            all_docs = list(self._data.documents.values())
+            self._reload_if_changed_locked()
+            all_docs = [d.model_copy() for d in self._data.documents.values()]
 
         seen_hashes: dict[str, DocumentEntry] = {}
         result: list[DocumentEntry] = []
@@ -228,7 +284,13 @@ class ManifestManager:
                     
                     matched_candidates = []
                     for f in disk_md_files:
-                        if clean_stem.lower() in f.name.lower() or f.stem.startswith(clean_stem):
+                        stem_l = f.stem.lower()
+                        clean_l = clean_stem.lower()
+                        if (
+                            f.stem == doc.id
+                            or stem_l == clean_l
+                            or (len(clean_l) >= 3 and stem_l.startswith(f"{clean_l}_"))
+                        ):
                             matched_candidates.append(f)
 
                     if matched_candidates:
@@ -241,10 +303,11 @@ class ManifestManager:
                         doc.status = "completed"
                         doc.error_message = None
 
-                        # 마크다운 본문 H1 제목 동기화
-                        md_title = _extract_title_from_markdown(best_md)
-                        if md_title:
-                            doc.title = md_title
+                        # 마크다운 본문 H1 제목 동기화 (파일명/기계식 ID 형태일 때만 치유)
+                        if is_raw_document_title(doc.title, doc.original_filename):
+                            md_title = _extract_title_from_markdown(best_md)
+                            if md_title:
+                                doc.title = md_title
 
                         # 에셋 디렉터리 동기화
                         candidate_asset = assets_dir / matched_doc_id
@@ -259,11 +322,12 @@ class ManifestManager:
 
                         reconciled_count += 1
                 else:
-                    # 실존하는 유효 완본의 경우, 마크다운 H1 제목과 매니페스트 제목 간 정합성 검사 및 자가 치유
-                    md_title = _extract_title_from_markdown(target_path)
-                    if md_title and doc.title != md_title:
-                        doc.title = md_title
-                        reconciled_count += 1
+                    # 실존하는 유효 완본의 경우, 제목이 파일명/기계식 ID 형태일 때만 마크다운 H1 제목으로 자가 치유
+                    if is_raw_document_title(doc.title, doc.original_filename):
+                        md_title = _extract_title_from_markdown(target_path)
+                        if md_title and doc.title != md_title:
+                            doc.title = md_title
+                            reconciled_count += 1
 
             # 3. 디스크에는 존재하나 매니페스트에 누락된 고아 마크다운 파일 등록
             registered_targets = {
@@ -282,8 +346,17 @@ class ManifestManager:
                         extracted_hash = hash_match.group(1).strip() if hash_match else ""
                         extracted_title = _extract_title_from_markdown(md_file) or md_file.stem
 
-                        # 이미 동일 해시의 정상 문서가 등록되어 있다면 중복 방지 및 디스크 잔여 파일 정리
-                        if extracted_hash and any(d.file_hash == extracted_hash and d.status == "completed" for d in self._data.documents.values()):
+                        # 이미 동일 해시의 정상 문서가 실제로 디스크에 존재할 때만 중복 고아 파일 정리
+                        has_existing_valid_doc = bool(
+                            extracted_hash and any(
+                                d.file_hash == extracted_hash
+                                and d.status == "completed"
+                                and d.target_md_path
+                                and Path(d.target_md_path).exists()
+                                for d in self._data.documents.values()
+                            )
+                        )
+                        if has_existing_valid_doc:
                             try:
                                 md_file.unlink(missing_ok=True)
                                 orphan_asset = assets_dir / md_file.stem

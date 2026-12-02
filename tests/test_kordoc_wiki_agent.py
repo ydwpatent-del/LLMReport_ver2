@@ -77,11 +77,15 @@ def test_pdf_routes_to_multimodal_ingest(tmp_path: Path):
     expected_content = "# 테스트보고서\n\n> - **원본 파일명**: `테스트보고서.pdf`\n\n![차트](/api/assets/test_pdf_001/image_001.png)\n\nPDF 본문 내용입니다."
 
     def fake_subprocess_run(cmd, *args, **kwargs):
-        # cmd 내 output_raw.md 경로를 찾아 더미 파일 생성
-        import re
-        m = re.search(r'-o\s+"([^"]+)"', cmd)
-        if m:
-            out_file = Path(m.group(1))
+        # shell=False 리스트 인자 기반 호출에서 -o 출력 파일 경로 추출
+        assert kwargs.get("shell") is False
+        out_path = None
+        if isinstance(cmd, list) and "-o" in cmd:
+            idx = cmd.index("-o")
+            if idx + 1 < len(cmd):
+                out_path = cmd[idx + 1]
+        if out_path:
+            out_file = Path(out_path)
             out_file.parent.mkdir(parents=True, exist_ok=True)
             out_file.write_text("# 1차 Raw 변환\n\n![img](images/image_001.png)", encoding="utf-8")
         res = MagicMock()
@@ -322,10 +326,14 @@ def test_large_pdf_chunked_parsing_preserves_image_paths_and_context(tmp_path: P
     valid_png_bytes = ihdr_valid + b"\x00" * 15000
 
     def fake_subprocess_run(cmd, *args, **kwargs):
-        import re
-        m = re.search(r'-o\s+"([^"]+)"', cmd)
-        if m:
-            out_file = Path(m.group(1))
+        assert kwargs.get("shell") is False
+        out_path = None
+        if isinstance(cmd, list) and "-o" in cmd:
+            idx = cmd.index("-o")
+            if idx + 1 < len(cmd):
+                out_path = cmd[idx + 1]
+        if out_path:
+            out_file = Path(out_path)
             out_file.parent.mkdir(parents=True, exist_ok=True)
             img_dir = out_file.parent / "images"
             img_dir.mkdir(parents=True, exist_ok=True)

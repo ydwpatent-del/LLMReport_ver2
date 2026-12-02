@@ -123,21 +123,27 @@ def test_is_gemini_key_permanently_exhausted_vs_rate_limited():
 
 
 def test_kordoc_wiki_agent_falls_back_to_next_model_on_429(monkeypatch, tmp_path):
-    """무료 보조 키에서 1순위 모델(3.8-flash)이 429 한도 초과 시 키를 버리지 않고 다음 모델(3.5-flash)로 폴백 성공하는지 검증한다."""
+    """무료 보조 키에서 1순위 모델이 429 한도 초과 시 키를 버리지 않고 다음 모델로 폴백 성공하는지 검증한다."""
+    from app.config import DEFAULT_GEMINI_MODELS
+
     monkeypatch.setenv("GEMINI_API_KEY", "free_key_1")
     monkeypatch.delenv("GEMINI_API_KEY_FALLBACK", raising=False)
+    monkeypatch.setattr("time.sleep", lambda _: None)
 
+    first_model = DEFAULT_GEMINI_MODELS[0]
+    second_model = DEFAULT_GEMINI_MODELS[1]
     agent = KordocWikiAgent(docs_dir=tmp_path / "docs", assets_dir=tmp_path / "assets")
 
     attempted_models = []
 
     def mock_generate_content(model, contents, config=None):
         attempted_models.append(model)
-        if model == "gemini-3.8-flash":
-            raise Exception("429 RESOURCE_EXHAUSTED: Quota exceeded for gemini-3.8-flash")
-        return MagicMock(text="# 3.5-flash로 변환된 완본 마크다운\n\n내용입니다.")
+        if model == first_model:
+            raise Exception(f"429 RESOURCE_EXHAUSTED: Quota exceeded for {first_model}")
+        return MagicMock(text="# 폴백 모델로 변환된 완본 마크다운\n\n내용입니다.")
 
     mock_client = MagicMock()
+    mock_client.models.list.return_value = []
     mock_client.models.generate_content.side_effect = mock_generate_content
 
     with patch("google.genai.Client", return_value=mock_client):
@@ -149,15 +155,16 @@ def test_kordoc_wiki_agent_falls_back_to_next_model_on_429(monkeypatch, tmp_path
             images_info=[]
         )
         assert result is not None
-        assert "# 3.5-flash로 변환된 완본 마크다운" in result
-        assert "gemini-3.8-flash" in attempted_models
-        assert "gemini-3.5-flash" in attempted_models
+        assert "# 폴백 모델로 변환된 완본 마크다운" in result
+        assert first_model in attempted_models
+        assert second_model in attempted_models
 
 
 def test_kordoc_wiki_agent_preserves_failed_chunks_with_raw_text(monkeypatch, tmp_path):
     """멀티 청크 처리 중 파트 2가 429 등으로 실패해도 파트 1만 덜렁 남지 않고, 실패 청크를 원본 텍스트로 보존하여 내용 누락 없는 완본을 반환하는지 검증한다."""
     monkeypatch.setenv("GEMINI_API_KEY", "single_key")
     monkeypatch.delenv("GEMINI_API_KEY_FALLBACK", raising=False)
+    monkeypatch.setattr("time.sleep", lambda _: None)
 
     agent = KordocWikiAgent(docs_dir=tmp_path / "docs", assets_dir=tmp_path / "assets")
 
@@ -174,6 +181,7 @@ def test_kordoc_wiki_agent_preserves_failed_chunks_with_raw_text(monkeypatch, tm
             raise Exception("429 RESOURCE_EXHAUSTED")
 
     mock_client = MagicMock()
+    mock_client.models.list.return_value = []
     mock_client.models.generate_content.side_effect = mock_generate_content
 
     with patch("google.genai.Client", return_value=mock_client):
